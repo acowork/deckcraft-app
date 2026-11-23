@@ -19,6 +19,16 @@ pub const FALLBACK_FAMILY: &str = "Inter";
 /// `epaint_default_fonts`; licence in ATTRIBUTION.md).
 pub const LAST_RESORT_FAMILY: &str = "Ubuntu";
 
+/// Bumped whenever faces are added to any [`FontDb`]. Render caches (a slide canvas, a thumbnail)
+/// key on it: without that, text drawn before a font arrived stayed tofu until something else
+/// forced a re-render, which is exactly what a late font hand-over looks like.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The current font generation; see [`GENERATION`].
+pub fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Compiled-in font files: the craft-fonts faces (Latin presentation fonts, then Japanese;
 /// empty without `CRAFT_FONTS_DIR`), then the last-resort face.
 pub fn bundled() -> Vec<&'static [u8]> {
@@ -184,6 +194,10 @@ pub struct FontFace {
     /// the typographic one: "Segoe UI Semibold" / "Regular" for Segoe UI Semibold. Documents name
     /// fonts this way.
     pub legacy: Option<(String, String)>,
+    /// Every family name the face carries, `family` first, then each language's typographic and
+    /// legacy names ("SimSun", "宋体"). A document may name the font in any of them: a Chinese
+    /// `.pptx` asks for 宋体, and the English name alone would miss it.
+    pub names: Vec<String>,
     /// usWeightClass-style weight (400 = regular).
     pub weight: f32,
     pub italic: bool,
@@ -481,6 +495,27 @@ fn face_names(f: &skrifa::FontRef<'_>) -> Option<(String, String)> {
     let family = name(f, &[StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME])?;
     let style = name(f, &[StringId::TYPOGRAPHIC_SUBFAMILY_NAME, StringId::SUBFAMILY_NAME]).unwrap_or_else(|| "Regular".into());
     Some((family, style))
+}
+
+/// A face keeps at most this many family names, so a hostile `name` table cannot grow the catalog.
+const MAX_FAMILY_NAMES: usize = 16;
+
+/// Every family name the face answers to: `family` first, then each language's typographic and
+/// legacy family names.
+fn family_names(f: &skrifa::FontRef<'_>, family: &str) -> Vec<String> {
+    let mut names = vec![family.to_string()];
+    for id in [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME] {
+        for s in f.localized_strings(id) {
+            if names.len() >= MAX_FAMILY_NAMES {
+                return names;
+            }
+            let s = s.to_string();
+            if !s.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(&s)) {
+                names.push(s);
+            }
+        }
+    }
+    names
 }
 
 /// A face's Windows (GDI) family and style (`name` IDs 1 and 2) when that family differs from the
@@ -852,6 +887,7 @@ fn make_face(bytes: FontBytes, index: u32, family: String, style: String, coords
     let legacy = if coords.is_empty() { legacy_names(&f, &family) } else { instance_legacy_names(&family, &style) };
     Some(FontFace {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        names: family_names(&f, &family),
         family,
         style,
         legacy,
@@ -1016,6 +1052,21 @@ impl FontDb {
         v
     }
 
+    /// Every family name a document may use, this language's and the others' (`宋体` next to
+    /// `SimSun`). What `font.list {all: true}` reports, so a host handing over system fonts can see
+    /// the ones already present under a different name.
+    pub fn all_family_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for f in self.read_faces().iter() {
+            v.extend(f.names.iter().cloned());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(self.read_catalog().iter().map(|c| c.family.clone()));
+        v.sort_by_key(|a| a.to_lowercase());
+        v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        v
+    }
+
     /// Style names available for `family` (Regular first, then by weight).
     pub fn styles(&self, family: &str) -> Vec<String> {
         let mut v: Vec<(bool, f32, String)> = self
@@ -1067,6 +1118,9 @@ impl FontDb {
                 faces.push(f);
                 added += 1;
             }
+        }
+        if added > 0 {
+            GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         added
     }
@@ -1248,9 +1302,11 @@ impl FontDb {
     }
 
     pub(crate) fn is_loaded(&self, family: &str) -> bool {
-        self.read_faces()
-            .iter()
-            .any(|f| f.family.eq_ignore_ascii_case(family) || f.legacy.as_ref().is_some_and(|(lf, _)| lf.eq_ignore_ascii_case(family)))
+        self.read_faces().iter().any(|f| {
+            f.family.eq_ignore_ascii_case(family)
+                || f.names.iter().any(|n| n.eq_ignore_ascii_case(family))
+                || f.legacy.as_ref().is_some_and(|(lf, _)| lf.eq_ignore_ascii_case(family))
+        })
     }
 
     /// A variable font's axes: (tag, name, min, default, max), empty for static fonts.
@@ -1311,6 +1367,11 @@ impl FontDb {
         let faces = self.read_faces();
         let mut cands: Vec<&Arc<FontFace>> = faces.iter().filter(|f| f.family.eq_ignore_ascii_case(family)).collect();
         let ns = norm(style);
+        if cands.is_empty() {
+            // The family named in another language (`宋体` for `SimSun`): its faces, by the same
+            // style rules as an English name.
+            cands = faces.iter().filter(|f| f.names.iter().any(|n| n.eq_ignore_ascii_case(family))).collect();
+        }
         if cands.is_empty() {
             // A Windows family name ("Segoe UI Semibold", "Arial Black"): its faces, matched by
             // their Windows style ("Regular", "Bold"…).

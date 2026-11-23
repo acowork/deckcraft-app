@@ -7624,3 +7624,14 @@ fn shape_adjust_and_quick_style_reject_invalid_index() {
     assert_eq!(s.doc().unwrap().shape(id).unwrap().style, before.style);
     s.execute("shape.adjust", &json!({"value": 0.4})).unwrap();
 }
+
+/// A trailing weight is not part of a family name: `等线 Light` is drawn by 等线's file, so
+/// `font.missing` must not ask the host for a face it already has.
+#[test]
+fn base_family_strips_a_weight_but_not_a_real_word() {
+    use crate::cmd::format::base_family;
+    assert_eq!(base_family("等线 Light"), Some("等线"));
+    assert_eq!(base_family("Roboto Semibold"), Some("Roboto"));
+    assert_eq!(base_family("Times New Roman"), None);
+    assert_eq!(base_family("Light"), None);
+}

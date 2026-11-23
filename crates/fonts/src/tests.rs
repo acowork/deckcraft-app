@@ -433,3 +433,13 @@ fn disabling_system_fallback_gates_automatic_family_loads() {
     db.set_system_fallback(false);
     assert!(!db.system_fallback_enabled());
 }
+
+#[test]
+fn adding_a_face_bumps_the_render_generation() {
+    // Every slide texture and thumbnail is cached under the font generation; a font that arrives
+    // later (the host handing over a system font) must therefore repaint them by itself.
+    let db = FontDb::with_font_dirs(Vec::new());
+    let before = generation();
+    assert_eq!(db.add_font(include_bytes!("../tests/fixtures/legacy-regular.ttf").to_vec()), 1);
+    assert!(generation() > before, "a face was added, so cached renders are stale");
+}

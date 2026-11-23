@@ -13,6 +13,9 @@ const SHOW_MS: f64 = 8000.0;
 pub struct Toast {
     pub text: String,
     pub at: f64,
+    /// A notice about fonts the document needs: it stops being true the moment they arrive,
+    /// so it is dismissed then instead of being left up for its full time.
+    pub auto_missing_fonts: bool,
 }
 
 /// The notice for fonts a presentation uses that aren't installed, or `None` when all are.
@@ -34,8 +37,15 @@ pub fn note_missing_fonts(app: &mut SlideApp) {
     if !app.fonts_noted.insert(d.uid) {
         return;
     }
+    if d.missing_fonts.is_empty() {
+        // Arrived after the open (a hosted app fetches them): drop the notice.
+        if app.fonts_noted.remove(&d.uid) && app.toast.as_ref().is_some_and(|t| t.auto_missing_fonts) {
+            app.toast = None;
+        }
+        return;
+    }
     if let Some(text) = missing_fonts_message(&d.missing_fonts) {
-        app.toast = Some(Toast { text, at: crate::now_ms() });
+        app.toast = Some(Toast { text, at: crate::now_ms(), auto_missing_fonts: true });
     }
 }
 

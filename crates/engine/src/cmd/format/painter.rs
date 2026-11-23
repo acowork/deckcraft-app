@@ -125,7 +125,7 @@ pub(super) fn state(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 /// Add a font from its bytes for this session (it then shows in the font menu and draws).
-pub(super) fn font_add(_s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn font_add(s: &mut Session, p: &Value) -> Result<Value> {
     let data = str_param(p, "data").and_then(base64_decode).ok_or_else(|| bad("font.add", "missing or invalid base64 `data`"))?;
     if data.len() > 64 << 20 {
         return Err(bad("font.add", "font file larger than 64 MB"));
@@ -134,7 +134,93 @@ pub(super) fn font_add(_s: &mut Session, p: &Value) -> Result<Value> {
     if faces == 0 {
         return Err(bad("font.add", "not a font DeckCraft can read (or already added)"));
     }
+    // The notice about fonts this computer lacks was computed when the document opened. The
+    // face has just arrived, so recompute: leaving the stale list up tells the user the
+    // opposite of what is drawn on the slide.
+    if let Ok(st) = s.doc_mut() {
+        st.missing_fonts = crate::fonts::missing_fonts(&st.doc);
+    }
     Ok(json!({"faces": faces}))
+}
+
+/// Every family the app can draw. The ACowork host asks for this (`font.list`) before handing over
+/// the system fonts a document names but this build lacks: a deck built for the web embeds only a
+/// few faces, so a `.pptx` in 宋体 would draw tofu without them.
+pub(super) fn font_list(_s: &mut Session, p: &Value) -> Result<Value> {
+    let db = deckcraft_fonts::FontDb::global();
+    // `all` adds the other languages' names, so a host comparing against what it can supply does not
+    // resend 宋体 when the face is already here as SimSun.
+    let families = if p.get("all").and_then(Value::as_bool).unwrap_or(false) {
+        db.all_family_names()
+    } else {
+        db.families()
+    };
+    Ok(json!({"families": families}))
+}
+
+/// `等线 Light` → `等线`: a font name's trailing weight is not part of the family.
+pub fn base_family(name: &str) -> Option<&str> {
+    let (head, tail) = name.rsplit_once(' ')?;
+    let weight = matches!(
+        tail.to_ascii_lowercase().as_str(),
+        "light" | "regular" | "medium" | "bold" | "semilight" | "semibold" | "thin" | "black"
+    );
+    (weight && !head.trim().is_empty()).then(|| head.trim())
+}
+
+/// Families this deck names that the app cannot draw. A `.pptx` carries typeface names, not
+/// glyphs, so a deck built for the web (which embeds a few faces) asks for 宋体 and gets tofu.
+/// The ACowork shell serves this machine's own copy at `/fonts/<family>`, so the deck loads
+/// exactly the faces it names instead of every font the host happens to have.
+pub(super) fn font_missing(s: &mut Session, _p: &Value) -> Result<Value> {
+    let db = deckcraft_fonts::FontDb::global();
+    let mut wanted: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut want = |name: &str| {
+        let name = name.trim();
+        // Empty is "inherit", and `+mj-lt` style entries point at the theme, which is read below.
+        if name.is_empty() || name.starts_with('+') {
+            return;
+        }
+        // `等线 Light` is a weight of 等线, and the file that carries it is the family's: the
+        // family being here means there is nothing left to fetch.
+        if db.has_family(name) || base_family(name).is_some_and(|b| db.has_family(b)) {
+            return;
+        }
+        wanted.entry(name.to_lowercase()).or_insert_with(|| name.to_string());
+    };
+    // `ready` tells the host the deck is parsed and laid out: an empty list before that means
+    // "nothing to say yet", not "this deck needs no fonts".
+    let Ok(state) = s.doc() else { return Ok(json!({"missing": [], "ready": false})) };
+    let doc = &state.doc;
+    for slide in &doc.slides {
+        for shape in &slide.shapes {
+            let Some(text) = shape.text.as_ref() else { continue };
+            for para in &text.paragraphs {
+                for run in &para.runs {
+                    want(&run.props.font.clone().unwrap_or_default());
+                    want(&run.props.font_ea.clone().unwrap_or_default());
+                    want(&run.props.font_cs.clone().unwrap_or_default());
+                }
+            }
+        }
+    }
+    // Theme typefaces live on the masters (`a:fontScheme`); a run that names nothing draws in them.
+    //
+    // Only the three script-neutral slots: the per-script list next to them is every language
+    // PowerPoint knows (Angsana New, Gautami, Nyala, …), so it reported 26 faces a Chinese deck
+    // never draws and buried the ones it does. A run that really sets a script face names it
+    // itself, and that run is read above.
+    // ponytail: per-script theme faces are not chased; if a deck's *only* font reference for some
+    // script is the theme list, its glyphs fall back instead of being fetched — add the script's
+    // `a:font` back here once a document shows the need.
+    for master in &doc.masters {
+        for set in [&master.theme.fonts.major, &master.theme.fonts.minor] {
+            want(&set.latin);
+            want(&set.ea);
+            want(&set.cs);
+        }
+    }
+    Ok(json!({"missing": wanted.into_values().collect::<Vec<_>>(), "ready": true}))
 }
 
 /// Catalog the installed fonts again, so fonts installed while DeckCraft runs appear.

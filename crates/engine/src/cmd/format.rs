@@ -27,9 +27,9 @@ use font::{
     bold, caps, clear, color, font, font_dialog, grow, highlight, italic, language, language_all, shrink, size, spacing, strike, subscript,
     superscript, text_transparency, underline,
 };
-pub use painter::Painted;
+pub use painter::{Painted, base_family};
 pub(crate) use painter::apply_painted;
-use painter::{font_add, font_rescan, painter_apply, painter_pick, state};
+use painter::{font_add, font_list, font_missing, font_rescan, painter_apply, painter_pick, state};
 use paragraph::{
     align, align_to, anchor, autofit, bullets, columns, direction, level, line_spacing, margins, numbering, paragraph, paragraph_dialog, rtl, wrap,
 };
@@ -40,6 +40,8 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "font.add", "Add Font", [], None, "{data: base64 TTF/OTF/TTC} → {faces} added for this session", always, font_add),
         cmd!(noundo "font.rescan", "Rescan Installed Fonts", ["Home", "Font"], None, "{} → {faces, families} (fonts installed since start-up)", always, font_rescan),
+        cmd!(noundo "font.list", "List Fonts", [], None, "{all?: bool} → {families} (every family the app can draw)", always, font_list),
+        cmd!(noundo "font.missing", "Missing Fonts", [], None, "{} → {missing} (families this deck names that the app cannot draw)", always, font_missing),
         cmd!("format.bold", "Bold", ["Home", "Font"], Some("Cmd+B"), "{on?: bool}", has_text_or_shapes, bold),
         cmd!("format.italic", "Italic", ["Home", "Font"], Some("Cmd+I"), "{on?: bool}", has_text_or_shapes, italic),
         cmd!(
