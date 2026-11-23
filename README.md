@@ -1,3 +1,5 @@
+> **ACowork hosted adaptation.** This fork packages DeckCraft so ACowork can install it as a hosted app. Public name: **DeckCraft (ACowork)**. It is based on DeckCraft by the ArtCraft team and is **not** an ArtCraft product. Hosted-app notes: [ACOWORK.md](ACOWORK.md). Upstream: [storytold/deckcraft](https://github.com/storytold/deckcraft).
+
 <p align="center">
   <a href="https://getartcraft.com/">
     <picture>

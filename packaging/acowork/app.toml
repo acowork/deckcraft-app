@@ -1,0 +1,45 @@
+id = "deckcraft"
+version = "0.19.3"
+name = "DeckCraft (ACowork)"
+description = "ACowork hosted adaptation of DeckCraft - Presentations and slide design in an iframe. Based on DeckCraft by the ArtCraft team; not an ArtCraft product."
+icon = "deckcraft"
+builtin = false
+
+[process]
+runtime = "generic"
+binary = "deckcraft-acowork"
+port_hint = 18093
+port_file = "deckcraft.port"
+health_path = "/health"
+
+[mcp]
+path = "/mcp"
+protocol = "streamable-http"
+auto_inject = true
+gateway_path = "/api/apps/deckcraft/mcp"
+
+[ui]
+path = "/ui/"
+mode = "webview"
+
+[ui.canvas]
+kind = "visual"
+preview_path = "/?file={workspace_file}"
+extensions = ["deckcraft", "pptx", "ppt", "potx", "ppsx"]
+
+[ui.nav]
+label = "DeckCraft (ACowork)"
+icon = "deckcraft"
+order = 43
+
+[activation]
+events = ["onStartup", "onNavigate"]
+
+[permissions]
+platform = ["identity.read", "context.read"]
+
+[package]
+app_api = 1
+# Filled by package.ps1 / package.sh for the target being built.
+platforms = ["windows-x86_64"]
+entry = "bin/deckcraft-acowork.exe"
