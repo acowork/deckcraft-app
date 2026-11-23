@@ -500,14 +500,14 @@ impl SlideApp {
                 Err(e) => self.set_status(e.to_string()),
             }
         } else {
-            self.save_as_dialog("deckcraft");
+            self.save_as_dialog("pptx");
         }
     }
 
     /// Saves to the page that keeps the files ([`Services::host_save`](crate::Services::host_save)).
     /// Save (`ext` `None`) writes the presentation's own file (the one the page sent, or the
     /// last one saved there) in that file's format, as the desktop app does; a presentation with
-    /// no file of its own is a new `.deckcraft` file, the name Save suggests on the desktop. Save
+    /// no file of its own is a new `.pptx` file, the name Save suggests on the desktop. Save
     /// As (`pptx`, `deckcraft`) is a new file named after the presentation. Once the page has the
     /// bytes, the presentation is saved and that name is its file. Returns the name, or why it
     /// wasn't saved (also shown in the status bar).
@@ -517,7 +517,7 @@ impl SlideApp {
         let own = d.path.as_deref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().to_string());
         let (name, save_as) = match (ext, own) {
             (None, Some(own)) => (own, false),
-            (ext, _) => (format!("{}.{}", d.title(), ext.unwrap_or("deckcraft")), true),
+            (ext, _) => (format!("{}.{}", d.title(), ext.unwrap_or("pptx")), true),
         };
         let saved = save_bytes(&d.doc, format_for_path(&name)).map_err(|e| e.to_string()).and_then(|bytes| {
             let host = self.services.host_save.as_mut().ok_or("no page to save to")?;
@@ -597,7 +597,7 @@ impl SlideApp {
                 UiRequest::Message { text } => self.set_status(text),
                 UiRequest::PickFile { purpose } => {
                     if purpose == "saveAs" {
-                        self.save_as_dialog("deckcraft");
+                        self.save_as_dialog("pptx");
                     }
                 }
                 UiRequest::Media { action, shape, ms } => {
