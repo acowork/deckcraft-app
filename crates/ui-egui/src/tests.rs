@@ -875,6 +875,76 @@ fn the_canvas_renders_only_the_slide_when_nothing_is_off_it() {
     assert_eq!(harness.state().textures.canvas_renders, n, "an unchanged slide isn't rendered again");
 }
 
+/// The canvas cache holds several slides: switching away and back must reuse the drawn texture
+/// instead of re-rasterizing (an image-heavy slide costs ~1s of single-threaded wasm compositing).
+#[test]
+fn switching_back_to_a_slide_reuses_its_canvas_texture() {
+    let mut h = canvas_harness();
+    h.state_mut().run("slide.new", json!({})).unwrap();
+    h.state_mut().run("slide.go", json!({"index": 0})).unwrap();
+    // Let the font generation settle first: a font arriving later changes the cache key and
+    // would legitimately re-render the first slide once, masking the switch-back hit.
+    h.run_steps(4);
+    h.state_mut().run("slide.go", json!({"index": 1})).unwrap();
+    h.run_steps(2);
+    // A font arriving bumps the generation and legitimately re-renders once; settle it first.
+    let mut font_gen = deckcraft_fonts::generation();
+    for _ in 0..10 {
+        h.run_steps(1);
+        let g = deckcraft_fonts::generation();
+        if g == font_gen { break; }
+        font_gen = g;
+    }
+    // Drop the textures drawn under the old font generation, then draw both slides once more.
+    h.state_mut().textures.invalidate();
+    h.state_mut().run("slide.go", json!({"index": 0})).unwrap();
+    h.run_steps(2);
+    h.state_mut().run("slide.go", json!({"index": 1})).unwrap();
+    h.run_steps(2);
+    let n = h.state().textures.canvas_renders;
+    h.state_mut().run("slide.go", json!({"index": 0})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().textures.canvas_renders, n, "switching back hits the per-slide canvas cache");
+}
+
+/// Idle pre-warm: once input and the last render have been quiet, the neighbours of the slide
+/// on screen are drawn ahead of time, so the first switch to them is a cache hit.
+#[test]
+fn idle_prewarms_the_neighbouring_slides() {
+    let mut h = canvas_harness();
+    h.state_mut().run("slide.new", json!({})).unwrap();
+    h.state_mut().run("slide.new", json!({})).unwrap();
+    h.state_mut().run("slide.go", json!({"index": 0})).unwrap();
+    // Fonts arrive in batches and each arrival invalidates the cache: wait until the
+    // generation has been stable for a few frames, or a late batch wipes the pre-warm.
+    let mut font_gen = deckcraft_fonts::generation();
+    let mut stable = 0;
+    for _ in 0..80 {
+        h.run_steps(1);
+        let g = deckcraft_fonts::generation();
+        stable = if g == font_gen { stable + 1 } else { 0 };
+        font_gen = g;
+        if stable >= 3 { break; }
+    }
+    h.state_mut().textures.invalidate();
+    h.run_steps(2);
+    let n = h.state().textures.canvas_renders;
+    // Quiet frames: each neighbour waits for its own idle window after the previous render,
+    // so allow two windows plus margin.
+    h.run_steps(140);
+    assert!(h.state().textures.canvas_renders > n, "idle pre-warm draws the neighbour without input");
+    // Tour once so every neighbour is warm (each visit pre-warms its own neighbours), then
+    // the switch itself must cost nothing.
+    for i in [1, 2, 0] {
+        h.state_mut().run("slide.go", json!({"index": i})).unwrap();
+        h.run_steps(2);
+    }
+    let n = h.state().textures.canvas_renders;
+    h.state_mut().run("slide.go", json!({"index": 1})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().textures.canvas_renders, n, "switching to a pre-warmed slide is a hit");
+}
+
 /// #431: the ribbon's Copy and Cut, the slide's context menu, the menus and the control
 /// channel all run the commands; they put the text on the system clipboard, as Ctrl+C and
 /// Ctrl+X do.
