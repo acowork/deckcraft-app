@@ -1,6 +1,6 @@
 use super::{
     Bullet, Effects, Fill, Line, ParaProps, Result, RunProps, Session, Shape, Strike, Value, bad, base64_decode, bool_or, current_para, current_run,
-    ed, edit_shapes, format_run, ids_param, json, ok, resolve, str_param,
+    ed, edit_shapes, format_run, has_text_or_shapes, ids_param, json, ok, resolve, str_param,
 };
 
 /// Formatting picked up by the Format Painter.
@@ -12,6 +12,11 @@ pub struct Painted {
     pub line: Option<Line>,
     pub effects: Option<Effects>,
     pub style: Option<deckcraft_model::ShapeStyle>,
+}
+
+/// Keeps disarming available when the source selection has gone away.
+pub(super) fn painter_enabled(s: &Session) -> std::result::Result<(), String> {
+    if s.painter.is_some() { Ok(()) } else { has_text_or_shapes(s) }
 }
 
 pub(super) fn painter_pick(s: &mut Session, p: &Value) -> Result<Value> {
