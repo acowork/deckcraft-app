@@ -837,8 +837,8 @@ impl FontDb {
         for f in self.read_faces().iter() {
             v.extend(f.names.iter().cloned());
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        v.extend(self.read_catalog().iter().map(|c| c.family.clone()));
+        // Shared catalogue primary names (lazy system fonts the host may already have supplied).
+        v.extend(self.catalog.families().iter().cloned());
         v.sort_by_key(|a| a.to_lowercase());
         v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         v
