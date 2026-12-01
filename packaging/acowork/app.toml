@@ -1,5 +1,5 @@
 id = "deckcraft"
-version = "0.19.3"
+version = "0.20.0"
 name = "DeckCraft (ACowork)"
 description = "ACowork hosted adaptation of DeckCraft - Presentations and slide design in an iframe. Based on DeckCraft by the ArtCraft team; not an ArtCraft product."
 icon = "deckcraft"

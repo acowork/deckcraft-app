@@ -14,9 +14,6 @@ use egui::{ColorImage, TextureFilter, TextureHandle, TextureOptions, TextureWrap
 
 #[derive(Clone, PartialEq)]
 struct Key {
-    /// The font generation this texture was drawn with: a font added after it was rendered
-    /// (a system font handed over by the host, a user-added one) must not hit this cache.
-    fonts: u64,
     slide: usize,
     master: usize,
     size: (u32, u32),
@@ -38,27 +35,17 @@ struct Entry {
     stamp: u64,
 }
 
-/// Canvas textures held per slide index. Switching back to a recently drawn slide must not
-/// re-rasterize it: an image-heavy slide costs ~1s of single-threaded wasm compositing, and a
-/// single-slot cache paid that on every switch. Bounded because each entry holds a device-pixel
-/// texture (~5-6 MB); this cache lives in the per-user wasm, not in the shared app server.
-const CANVAS_MAX: usize = 6;
-
 #[derive(Default)]
 pub struct Textures {
-    canvas: HashMap<usize, Entry>,
+    canvas: Option<Entry>,
     /// How far the canvas slide's shapes reach (from their boxes), for the slide and master `Arc`s
     /// held (kept alive so their addresses can't be reused).
     estimate: Option<(Arc<Slide>, Option<Arc<Master>>, Rect)>,
-    /// How far the last canvas render of a slide actually drew, by slide `Arc` address: text
-    /// spilling out of its box shows there. Per slide so a revisit rebuilds the same cache key.
-    drawn: HashMap<usize, Rect>,
+    /// How far the last canvas render of a slide (by index) actually drew: text spilling out of
+    /// its box shows there.
+    drawn: Option<(usize, Rect)>,
     /// Canvas renders so far (tests, performance checks).
     pub canvas_renders: u64,
-    /// Wall clock of the last input event, and of the last real canvas render: the idle
-    /// pre-warm waits for both to be quiet so it never piles onto a frame the user caused.
-    idle_since: f64,
-    last_render: f64,
     thumbs: HashMap<usize, Entry>,
     /// Thumbnails actually rendered, over the life of this cache. The number *held*
     /// ([`Textures::thumb_count`]) cannot see a pane that renders the same rows over and over --
@@ -290,15 +277,14 @@ impl Textures {
                 r
             }
         };
-        let reach = match self.drawn.get(&(Arc::as_ptr(&slide) as usize)) {
-            Some(d) => estimate.union(*d),
-            None => estimate,
+        let reach = match self.drawn {
+            Some((i, d)) if i == index => estimate.union(d),
+            _ => estimate,
         };
         // The GPU's (or software fallback's) texture limit: a larger canvas texture panics in egui.
         let max_side = max_side(ctx);
         let want = fit_texture(deckcraft_render::pasteboard_region(size, scale, reach, visible), visible, max_side);
         let key = Key {
-            fonts: deckcraft_fonts::generation(),
             slide: Arc::as_ptr(&slide) as usize,
             master: master.as_ref().map(|m| Arc::as_ptr(m) as usize).unwrap_or(0),
             size,
@@ -307,12 +293,9 @@ impl Textures {
             want,
             editing_text,
         };
-        self.clock += 1;
-        let clock = self.clock;
-        if let Some(e) = self.canvas.get_mut(&index)
+        if let Some(e) = &self.canvas
             && e.key == key
         {
-            e.stamp = clock;
             return Some((e.tex.clone(), e.region));
         }
         let t0 = crate::now_ms();
@@ -334,7 +317,6 @@ impl Textures {
         };
         let (mut img, drawn) = render(want);
         self.canvas_renders += 1;
-        self.last_render = ctx.input(|i| i.time);
         let mut region = want;
         // Text spilling out of its box can reach further than the boxes said. Once drawn, the
         // region it calls for is known (and is next frame's key): render again only if it shows
@@ -346,23 +328,17 @@ impl Textures {
             img = render(region).0;
             self.canvas_renders += 1;
         }
-        self.drawn.insert(Arc::as_ptr(&slide) as usize, drawn);
+        self.drawn = Some((index, drawn));
         self.last_render_ms = crate::now_ms() - t0;
         let ci = to_color_image(&img, grayscale);
-        let tex = match self.canvas.remove(&index) {
+        let tex = match self.canvas.take() {
             Some(mut e) => {
                 replace_editor(ctx, &mut e.tex, ci);
                 e.tex
             }
-            None => upload_editor(ctx, format!("slide-canvas-{index}"), ci),
+            None => upload_editor(ctx, "slide-canvas", ci),
         };
-        self.canvas.insert(index, Entry { key, tex: tex.clone(), region, _slide: slide, _master: master, stamp: clock });
-        if self.canvas.len() > CANVAS_MAX {
-            let oldest = self.canvas.iter().min_by_key(|(_, e)| e.stamp).map(|(k, _)| *k);
-            if let Some(k) = oldest {
-                self.canvas.remove(&k);
-            }
-        }
+        self.canvas = Some(Entry { key, tex: tex.clone(), region, _slide: slide, _master: master, stamp: 0 });
         Some((tex, region))
     }
 
@@ -377,55 +353,11 @@ impl Textures {
         self.thumb_renders
     }
 
-    /// Render the slides next to `current` while the app is idle, one per call, so the first
-    /// switch to them hits the cache instead of paying the composite then. Only starts once
-    /// input AND the last real render have both been quiet for `IDLE`, so it never piles onto
-    /// a frame the user caused; a cached neighbour is a cheap key compare, not a render.
-    /// ponytail: the composite runs on the main thread (wasm has no worker threads here), so
-    /// warming one slide is a single ~1s hitch while idle; upgrade path = offscreen worker.
-    pub fn prewarm_neighbours(
-        &mut self,
-        ctx: &egui::Context,
-        p: &Presentation,
-        current: usize,
-        size: (u32, u32),
-        visible: Region,
-        grayscale: bool,
-    ) {
-        const IDLE: f64 = 1.0;
-        let now = ctx.input(|i| i.time);
-        if !ctx.input(|i| i.events.is_empty()) {
-            self.idle_since = now;
-        }
-        let targets: Vec<usize> = [current.checked_add(1), current.checked_sub(1)]
-            .into_iter()
-            .flatten()
-            .filter(|&i| {
-                i != current
-                    && i < p.slides.len()
-                    // A neighbour drawn under an older font generation is stale: refresh it
-                    // here rather than leaving the miss to the first switch.
-                    && !self.canvas.get(&i).is_some_and(|e| e.key.fonts == deckcraft_fonts::generation())
-            })
-            .collect();
-        if targets.is_empty() {
-            return;
-        }
-        let quiet = (now - self.idle_since).min(now - self.last_render);
-        if quiet < IDLE {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(IDLE - quiet));
-            return;
-        }
-        // Static frame: a neighbour carrying GIFs re-renders on visit with its own frame key.
-        self.slide(ctx, p, targets[0], size, visible, true, 0, grayscale, &[], None, None);
-        ctx.request_repaint_after(std::time::Duration::from_millis(30));
-    }
-
     /// Force the canvas to re-render next time (fonts loaded, theme changed in place…).
     pub fn invalidate(&mut self) {
-        self.canvas.clear();
+        self.canvas = None;
         self.estimate = None;
-        self.drawn.clear();
+        self.drawn = None;
         self.thumbs.clear();
     }
 
@@ -446,7 +378,6 @@ impl Textures {
         let master = master_of(p, &slide);
         let h = (width_px as f64 * p.slide_size.height / p.slide_size.width.max(1.0)).round().max(1.0) as u32;
         let key = Key {
-            fonts: deckcraft_fonts::generation(),
             slide: Arc::as_ptr(&slide) as usize,
             master: master.as_ref().map(|m| Arc::as_ptr(m) as usize).unwrap_or(0),
             size: (width_px, h),
