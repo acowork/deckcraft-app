@@ -272,7 +272,7 @@ impl SlideApp {
 
     /// Posts a notice through the next shell pass, including over the File and show pages.
     pub fn notify(&mut self, msg: impl Into<String>) {
-        self.toast = Some(toast::Toast { text: msg.into(), at: now_ms(), auto_missing_fonts: false });
+        self.notices.enqueue(craft::ui::notices::PostedNotice::new(msg));
     }
 
     /// Returns a status message only while its six-second linger is active.
