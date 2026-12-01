@@ -32,7 +32,8 @@ pub(crate) use painter::apply_painted;
 use painter::{font_add, font_list, font_missing, font_rescan, painter_apply, painter_enabled, painter_pick, state};
 // PLAN: assumed paragraph::PARAGRAPH_PT_RANGE: RangeInclusive<f64> (dialogs-w8)
 // PLAN: assumed paragraph::COLUMN_COUNT_RANGE: RangeInclusive<u32> (dialogs-w8)
-pub use paragraph::{COLUMN_COUNT_RANGE, PARAGRAPH_PT_RANGE};use paragraph::{
+pub use paragraph::{COLUMN_COUNT_RANGE, PARAGRAPH_PT_RANGE};
+use paragraph::{
     align, align_to, anchor, autofit, bullets, columns, direction, level, line_spacing, margins, numbering, paragraph, paragraph_dialog, rtl, wrap,
 };
 use ruler::{ruler, tabs};
