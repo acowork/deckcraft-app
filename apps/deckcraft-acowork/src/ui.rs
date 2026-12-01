@@ -55,6 +55,30 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
   }
   function startTheme(){applyTheme();if(applied===null&&!themeTimer)themeTimer=setInterval(applyTheme,200);}
 
+  // The host's interface language, mapped onto the app's own command. The table
+  // and the command are the app's business, the waiting for its page API to
+  // exist is the bridge's — same split as the theme above.
+  var lastLang=null,langApplied=null,langTimer=null;
+  function langCommand(tag){return null;}
+  function stopLang(){if(langTimer){clearInterval(langTimer);langTimer=null;}}
+
+  function applyLang(){
+    if(lastLang===null)return;
+    if(langApplied===lastLang){stopLang();return;}
+    var c=null,a=api();
+    // The table is the app's own code and a broken one is a build bug, not something to
+    // retry: say nothing and stop, so a throwing mapping cannot have the bridge polling
+    // the host with an error every tick.
+    try{c=langCommand(lastLang);}catch(e){langApplied=lastLang;stopLang();return;}
+    if(!c){langApplied=lastLang;stopLang();return;}
+    try{
+      if(a&&typeof a.execute==="function"){a.execute(c[0],c[1]);langApplied=lastLang;}
+      else if(a&&typeof a.command==="function"){a.command(c[0],JSON.stringify(c[1]));langApplied=lastLang;}
+    }catch(e){}
+    if(langApplied===lastLang)stopLang();
+  }
+  function startLang(){applyLang();if(langApplied===null&&!langTimer)langTimer=setInterval(applyLang,200);}
+
   // The font stack lives in the app's wasm memory, so every frame reload starts
   // without it. Faces are fetched from this app's own origin and kept in the
   // page's own store, so a reopen of the same document re-adds them locally
@@ -227,6 +251,7 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
       });
       captureDownloads();
       startTheme();
+      startLang();
     }
   }
 
@@ -245,6 +270,97 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
         });
       }catch(e){}
     },1500);
+  }
+
+  // The app's own file chooser, answered by the host instead.
+  //
+  // A wasm app raises it two ways and both end on the same foreign card: with no
+  // transient user activation rfd never clicks its input at all — it shows an
+  // "Ok / Cancel" box around a bare `<input type=file>` — and with activation the
+  // click goes to a panel the shell never sees. The host asks the OS instead: a
+  // native dialog needs no activation. Only once the host says it serves
+  // `openRequest`, because an older host answers nothing and the app would have
+  // lost a picker that used to work.
+  var PICK_MS=300000,hostCanOpen=false,pick=null,pickSeq=0,answered={},answeredCount=0;
+  var inputClick=window.HTMLInputElement?window.HTMLInputElement.prototype.click:null;
+  function markAnswered(id){
+    if(answeredCount>16){answered={};answeredCount=0;}
+    answered[id]=true;answeredCount++;
+  }
+
+  function endPick(){
+    if(!pick)return;
+    clearTimeout(pick.timer);
+    var input=pick.input;
+    pick=null;
+    // The app's pick stays outstanding until its input closes, and a pending one
+    // blocks every later pick, so close it even though the file never came.
+    try{input.dispatchEvent(new Event("cancel"));}catch(e){}
+  }
+
+  // The answer goes back *through the input that asked*: the app built it, the app
+  // reads `input.files` and routes the contents to whoever was waiting (File >
+  // Open, an image import, a template). Handing the bytes to a fixed entry instead
+  // would answer every dialog with the wrong one, so this page never decides what
+  // a pick was for.
+  function fillPick(d){
+    var p=pick;
+    pick=null;
+    if(!p)return;
+    clearTimeout(p.timer);
+    markAnswered(p.id);
+    var input=p.input,name=d.name||"document",bytes=d.bytes;
+    if(!(bytes instanceof Uint8Array))bytes=new Uint8Array(bytes||[]);
+    var ok=false;
+    try{
+      var dt=new DataTransfer();
+      dt.items.add(new File([bytes],name));
+      input.files=dt.files;
+      ok=input.files.length===1&&input.files[0].name===name;
+    }catch(e){ok=false;}
+    if(!ok){
+      // A build that will not accept an outside file says so and closes its own
+      // dialog: a silent drop would leave the app waiting for a pick nobody answers.
+      try{input.dispatchEvent(new Event("cancel"));}catch(e){}
+      post({channel:"acowork",type:"openFailed",id:p.id,error:"this app build cannot take a host-picked file"});
+      return;
+    }
+    // The app settles its pick on a `change` from the input, and a hidden one has
+    // to be focusable for the read to land.
+    try{input.focus();}catch(e){}
+    input.dispatchEvent(new Event("change"));
+    post({channel:"acowork",type:"opened",id:p.id});
+  }
+
+  function beginPick(input){
+    if(pick&&pick.input===input)return;   // the same dialog, seen from both entrances
+    if(pick)endPick();
+    var id="host-"+(++pickSeq);
+    pick={id:id,input:input,timer:setTimeout(endPick,PICK_MS)};
+    post({channel:"acowork",type:"openRequest",id:id,accept:input.accept||""});
+  }
+
+  // rfd's no-activation fallback: the card is in the page and nothing was ever
+  // clicked, so the patch below cannot fire. Take the card down the moment one
+  // appears — the app keeps waiting on its own input either way.
+  function takeover(){
+    if(!hostCanOpen||pick)return;
+    var input=document.getElementById("rfd-input");
+    if(!input||input.type!=="file"||input.multiple)return;
+    var ov=document.getElementById("rfd-overlay");
+    if(!ov||ov.className.indexOf("hidden")>=0)return;
+    ov.className="hidden";
+    beginPick(input);
+  }
+
+  if(inputClick){
+    window.HTMLInputElement.prototype.click=function(){
+      // A multi-select pick is not the host's to answer: it serves one file.
+      if(this.type!=="file"||!hostCanOpen||this.multiple)return inputClick.call(this);
+      var ov=document.getElementById("rfd-overlay");
+      if(ov)ov.className="hidden";
+      beginPick(this);
+    };
   }
 
   function fire(kind,detail){
@@ -346,7 +462,7 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
   function flush(){if(pending)attempt(pending);}
 
   try{
-    observed=new MutationObserver(function(){watch();});
+    observed=new MutationObserver(function(){watch();takeover();});
     observed.observe(document.documentElement,{childList:true,subtree:true});
   }catch(e){}
   watch();
@@ -355,7 +471,22 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
     var d=e.data;
     if(!d||d.channel!=="acowork")return;
     if(d.type==="theme"){lastDark=(d.theme==="dark");applied=null;startTheme();}
-    else if(d.type==="openFile")deliver(d);
+    // A repeat of the same tag is dropped: the host re-sends its language on every
+    // chrome change, and re-applying it would undo a language the user picked in
+    // the app's own options.
+    else if(d.type==="locale"){if(d.locale&&d.locale!==lastLang){lastLang=d.locale;langApplied=null;startLang();}}
+    else if(d.type==="caps"){
+      hostCanOpen=(d.features||[]).indexOf("openRequest")>=0;
+      if(hostCanOpen)takeover();
+    }
+    else if(d.type==="openCancelled"){if(!d.id||(pick&&pick.id===d.id))endPick();}
+    else if(d.type==="openFile"){
+      var id=(d.id===undefined||d.id===null)?null:d.id;
+      if(pick&&id!==null&&pick.id===id){fillPick(d);return;}
+      // An answer this page already gave is not a second document to open.
+      if(id!==null&&answered[id])return;
+      deliver(d);
+    }
     else if(d.type==="saved")fire("saved",{id:d.id});
     else if(d.type==="saveFailed")fire("failed",{error:d.error||"save failed",id:d.id});
   });
@@ -448,6 +579,18 @@ mod tests {
         assert!(out.contains(BRIDGE_MARK));
         assert!(out.contains("deckcraft"));
         assert!(out.contains("openFile") || out.contains("file.open"));
+        // Bridge v2: the version is announced so the host retries an unacknowledged
+        // hand-over, and a file the page cannot pick itself is asked of the host —
+        // without that gate a hosted build answers every Open with rfd's fallback
+        // card instead of the platform's dialog.
+        assert!(out.contains("type:\"hello\",bridge:2"));
+        assert!(out.contains("type:\"opened\""));
+        assert!(out.contains("type:\"openFailed\""));
+        assert!(out.contains("type:\"openRequest\""));
+        assert!(out.contains("d.type===\"openCancelled\""));
+        assert!(out.contains("HTMLInputElement.prototype.click"));
+        assert!(out.contains("input.files=dt.files"));
+        assert!(out.contains("d.type===\"locale\""));
         let again = inject_acowork_bridge(&out);
         assert_eq!(
             out.matches(BRIDGE_MARK).count(),
