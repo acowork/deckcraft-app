@@ -209,6 +209,8 @@ pub struct SlideApp {
     /// A presentation being read in the background.
     pub opening: Option<opening::Opening>,
     fonts_noted: std::collections::HashSet<u64>,
+    /// When the active doc first still lacked fonts (seconds); toast waits for host `font.add`.
+    fonts_missing_since: std::collections::HashMap<u64, f64>,
     /// Frame and picture rendering measurements.
     pub perf: Perf,
     show_instance: u64,
@@ -237,6 +239,9 @@ pub struct SlideApp {
     intake: Option<craft::platform::open::FileIntake>,
     at_exit: Option<Box<dyn FnOnce()>>,
     left: bool,
+    /// Presentations opened or saved in this browser session, keyed by path and file name, so
+    /// Recent can reopen them when there is no filesystem to read.
+    web_bytes: HashMap<String, std::sync::Arc<[u8]>>,
 }
 
 #[cfg(test)]

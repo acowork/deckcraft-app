@@ -35,7 +35,11 @@ pub fn install_embedded_fonts(p: &Presentation) {
 pub fn missing_fonts(p: &Presentation) -> Vec<String> {
     let db = FontDb::global();
     // used_fonts is already free of case-insensitive duplicates.
-    let mut out: Vec<String> = used_fonts(p).into_iter().filter(|f| !f.starts_with('.') && !db.has_family(f)).collect();
+    let mut out: Vec<String> = used_fonts(p)
+        .into_iter()
+        // `Comic Sans MS Bold` is the Bold style of Comic Sans MS, not a separate install.
+        .filter(|f| !f.starts_with('.') && !db.has_family_for_document(f))
+        .collect();
     out.sort_by_key(|f| f.to_lowercase());
     out
 }

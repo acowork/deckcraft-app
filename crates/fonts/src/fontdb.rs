@@ -724,6 +724,61 @@ pub fn base_style(style: &str) -> &str {
     style.split('{').next().unwrap_or(style).trim()
 }
 
+/// A document typeface that is really `family` + a trailing GDI weight/style
+/// (`Comic Sans MS Bold` → `("Comic Sans MS", "Bold")`). Does not strip richer Windows families
+/// such as `Segoe UI Semibold` / `Montserrat ExtraBold` — those keep their own name table entries.
+pub fn gdi_weight_family(name: &str) -> Option<(&str, &str)> {
+    let name = name.trim();
+    const MULTI: &[(&str, &str)] = &[
+        ("Bold Italic", "Bold Italic"),
+        ("Bold Oblique", "Bold Oblique"),
+        ("Italic", "Italic"),
+        ("Oblique", "Oblique"),
+    ];
+    for &(suffix, style) in MULTI {
+        if let Some(base) = strip_ascii_suffix(name, suffix) {
+            return Some((base, style));
+        }
+    }
+    const SINGLE: &[(&str, &str)] = &[
+        ("Regular", "Regular"),
+        ("Bold", "Bold"),
+        ("Light", "Light"),
+        ("Medium", "Medium"),
+        ("Thin", "Thin"),
+        ("Black", "Black"),
+        ("Semilight", "Semilight"),
+        ("Semibold", "Semibold"),
+    ];
+    for &(suffix, style) in SINGLE {
+        if let Some(base) = strip_ascii_suffix(name, suffix) {
+            return Some((base, style));
+        }
+    }
+    None
+}
+
+fn strip_ascii_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let name_b = name.as_bytes();
+    let suf_b = suffix.as_bytes();
+    if name_b.len() <= suf_b.len() + 1 {
+        return None;
+    }
+    let start = name_b.len() - suf_b.len();
+    if name_b[start - 1] != b' ' {
+        return None;
+    }
+    if !name_b[start..].eq_ignore_ascii_case(suf_b) {
+        return None;
+    }
+    let base = name[..start - 1].trim_end();
+    (!base.is_empty()).then_some(base)
+}
+
+fn plain_run_style(style: &str) -> bool {
+    matches!(base_style(style).to_ascii_lowercase().as_str(), "" | "regular" | "normal")
+}
+
 fn norm(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
@@ -860,6 +915,12 @@ impl FontDb {
         v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
         v.dedup_by(|a, b| a.2 == b.2);
         v.into_iter().map(|t| t.2).collect()
+    }
+
+    /// How many faces a TTF/OTF/TTC file would yield (0 if unparseable). Used by `font.add` to tell
+    /// "already loaded" apart from "not a font".
+    pub fn faces_in_font_file(bytes: &[u8]) -> usize {
+        enumerate_faces(bytes).len()
     }
 
     /// Add a user font (TTF/OTF/TTC bytes). Returns the number of faces added (0 if unparseable or
@@ -1009,9 +1070,19 @@ impl FontDb {
     /// see `office_twin`); any other missing family is drawn in Calibri (or Carlito).
     /// Monospaced families keep a monospaced substitute instead of falling back to Calibri.
     /// DeckCraft's own default family keeps [`FontDb::face`]'s fallbacks.
+    ///
+    /// A GDI-style name with a trailing weight (`Comic Sans MS Bold`) draws with that weight of
+    /// the base family when the base is installed — those files name themselves `Comic Sans MS` /
+    /// `Bold`, not a separate family.
     pub fn document_face(&self, family: &str, style: &str) -> Arc<FontFace> {
         if family.eq_ignore_ascii_case(FALLBACK_FAMILY) || has_metric_twin(family) || is_office_cloud_font(family) || self.has_family(family) {
             return self.face(family, style);
+        }
+        if let Some((base, implied)) = gdi_weight_family(family) {
+            if self.has_family(base) {
+                let st = if plain_run_style(style) { implied } else { style };
+                return self.face(base, st);
+            }
         }
         if let Some(twin) = office_twin(family) {
             return self.face(twin, style);
@@ -1023,6 +1094,15 @@ impl FontDb {
     }
 
     fn try_family(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
+        self.try_family_inner(family, style).or_else(|| {
+            // `Comic Sans MS Bold` → the Bold style of `Comic Sans MS` (the TTF's real family).
+            let (base, implied) = gdi_weight_family(family)?;
+            let st = if plain_run_style(style) { implied } else { style };
+            self.try_family_inner(base, st)
+        })
+    }
+
+    fn try_family_inner(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
         // Every installed file of the family first, so the best style is among the candidates. The
         // lock is held while the files load, so another thread looking up the family waits for
         // them rather than finding none and falling back to another family.
@@ -1052,6 +1132,16 @@ impl FontDb {
             return true;
         }
         self.catalog.family(family).is_some() || !self.legacy_faces(family).is_empty()
+    }
+
+    /// Like [`has_family`], but a trailing GDI weight (`Comic Sans MS Bold`) also matches when the
+    /// base family is present. Font menus keep the stricter [`has_family`]; missing-font notices
+    /// and document drawing use this.
+    pub fn has_family_for_document(&self, family: &str) -> bool {
+        if self.has_family(family) {
+            return true;
+        }
+        gdi_weight_family(family).is_some_and(|(base, _)| self.has_family(base))
     }
 
     /// The cataloged faces whose Windows family is `family` ("Segoe UI Semibold"): the catalogue

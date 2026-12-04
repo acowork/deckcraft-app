@@ -135,9 +135,15 @@ pub(super) fn font_add(s: &mut Session, p: &Value) -> Result<Value> {
     if data.len() > 64 << 20 {
         return Err(bad("font.add", "font file larger than 64 MB"));
     }
-    let faces = deckcraft_fonts::FontDb::global().add_font(data);
+    let db = deckcraft_fonts::FontDb::global();
+    let faces = db.add_font(data.clone());
     if faces == 0 {
-        return Err(bad("font.add", "not a font DeckCraft can read (or already added)"));
+        // Parallel `/fonts` loads of the same TTC (微软雅黑 + Microsoft YaHei) hit this: the first
+        // add wins, the second sees every face already present. That is success for the host, not
+        // "refused".
+        if deckcraft_fonts::FontDb::faces_in_font_file(&data) == 0 {
+            return Err(bad("font.add", "not a font DeckCraft can read"));
+        }
     }
     // The notice about fonts this computer lacks was computed when the document opened. The
     // face has just arrived, so recompute: leaving the stale list up tells the user the
@@ -186,9 +192,9 @@ pub(super) fn font_missing(s: &mut Session, _p: &Value) -> Result<Value> {
         if name.is_empty() || name.starts_with('+') {
             return;
         }
-        // `等线 Light` is a weight of 等线, and the file that carries it is the family's: the
-        // family being here means there is nothing left to fetch.
-        if db.has_family(name) || base_family(name).is_some_and(|b| db.has_family(b)) {
+        // `等线 Light` / `Comic Sans MS Bold` are weights of the base family: nothing left to fetch
+        // once that family can draw.
+        if db.has_family_for_document(name) {
             return;
         }
         wanted.entry(name.to_lowercase()).or_insert_with(|| name.to_string());

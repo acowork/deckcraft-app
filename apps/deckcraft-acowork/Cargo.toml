@@ -25,3 +25,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 deckcraft-mcp = { workspace = true }
 deckcraft-engine = { workspace = true }
 base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"

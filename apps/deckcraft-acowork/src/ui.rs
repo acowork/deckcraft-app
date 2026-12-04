@@ -14,7 +14,7 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
 (function(){
   var APP="deckcraft";
   var PAGE=(window.parent&&window.parent!==window)?window.parent:null;
-  var TAGGED="data-acowork-canvas",observed=null,appReady=false;
+  var TAGGED="data-acowork-canvas",observed=null,appReady=false,saidHello=false;
   var pending=null,opened=null,lastDark=null,applied=null,themeTimer=null,seen={};
   var MAX_TRIES=6;
 
@@ -22,9 +22,27 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
   function api(){try{return window[APP]||null;}catch(e){return null;}}
   function stopTimer(){if(themeTimer){clearInterval(themeTimer);themeTimer=null;}}
 
+  // Drop Craft's static "Loading …" node if weave left one — Desktop splash
+  // owns boot (icon + light bar). Ids like `wordcraft_loading`.
+  function dropLoading(){
+    try{
+      var list=document.querySelectorAll("[id$=\"_loading\"]");
+      for(var i=0;i<list.length;i++){
+        var n=list[i];
+        if(n&&n.parentNode)n.parentNode.removeChild(n);
+      }
+    }catch(e){}
+  }
+  dropLoading();
+
   // The host learns the app is up from `hello` (bridge 2), and an old host from
   // `ready`. Both, because a package outlives the Desktop build hosting it.
+  // Only fire once the wasm canvas is listening — earlier and the host splash
+  // lifts onto a blank/boot frame for ~1s (ADR-127).
   function hello(){
+    if(saidHello)return;
+    saidHello=true;
+    dropLoading();
     post({channel:"acowork",type:"hello",bridge:2,app:APP});
     post({channel:"acowork",type:"ready"});
   }
@@ -37,6 +55,54 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
   window.addEventListener("unhandledrejection",function(e){
     post({channel:"acowork",type:"error",message:String((e&&e.reason)||"unhandled rejection")});
   });
+
+  // Craft "Download" / Help / doc links call egui `open_url` → eframe
+  // `window.open` (or FigCraft in-place `location.set_href`). Inside a Tauri
+  // webview those are denied or would navigate the iframe away. Hand off
+  // external http(s)/mailto to the Desktop host (`shell.open`). Same-origin
+  // URLs stay local (DeckCraft presenter popup, in-app hashes).
+  function isExternalUrl(u){
+    u=String(u||"");
+    if(/^mailto:/i.test(u))return true;
+    if(!/^https?:\/\//i.test(u))return false;
+    try{
+      var a=document.createElement("a");
+      a.href=u;
+      return a.origin!==location.origin;
+    }catch(e){return true;}
+  }
+  function handOffUrl(u){
+    if(!PAGE||!isExternalUrl(u))return false;
+    post({channel:"acowork",type:"openUrl",url:String(u)});
+    return true;
+  }
+  var nativeOpen=window.open;
+  window.open=function(url,target,features){
+    if(handOffUrl(url)){
+      // eframe treats a null return as failure; stub is enough.
+      return {closed:false,close:function(){},focus:function(){}};
+    }
+    return nativeOpen?nativeOpen.call(window,url,target,features):null;
+  };
+  // FigCraft prototype "Open link" in-place uses location.set_href — without
+  // this the iframe navigates off the app (or fails) instead of the OS browser.
+  try{
+    var loc=window.location;
+    var nativeAssign=loc.assign.bind(loc);
+    var nativeReplace=loc.replace.bind(loc);
+    loc.assign=function(u){if(handOffUrl(u))return;return nativeAssign(u);};
+    loc.replace=function(u){if(handOffUrl(u))return;return nativeReplace(u);};
+    var hrefDesc=Object.getOwnPropertyDescriptor(Location.prototype,"href")
+      ||Object.getOwnPropertyDescriptor(loc,"href");
+    if(hrefDesc&&hrefDesc.set){
+      Object.defineProperty(loc,"href",{
+        configurable:true,
+        enumerable:true,
+        get:hrefDesc.get?hrefDesc.get.bind(loc):function(){return String(loc);},
+        set:function(u){if(handOffUrl(u))return;hrefDesc.set.call(loc,u);}
+      });
+    }
+  }catch(e){}
 
   // The app's own light/dark command, over its page API.
   function themeCommand(dark){return ["view.dark",{on:dark}];}
@@ -146,51 +212,66 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
     return base+"/fonts/"+encodeURIComponent(family);
   }
 
-  // A face that could not be fetched is the reason a document still draws tofu and still
-  // says "isn't installed". Say so on the host's notice bar instead of failing silently:
-  // the URL and the status are the whole diagnosis.
+  // HTTP 404 for missing faces is expected — console only. Real transport /
+  // font.add failures still notify the host bar once.
   var fontFails={};
-  function fontFail(family,why){
+  function fontFail(family,why,noisy){
     if(fontFails[family])return;
     fontFails[family]=1;
-    post({channel:"acowork",type:"notify",message:"font "+family+": "+why});
+    try{console.warn("[acowork fonts]",family,why);}catch(e){}
+    if(noisy)post({channel:"acowork",type:"notify",message:"font "+family+": "+why});
+  }
+
+  // One in-flight fetch per family: 微软雅黑 + Microsoft YaHei both hit the same TTC.
+  var fontLoads={};
+  function fetchAndAdd(family){
+    var url=fontUrl(family);
+    return fetch(url).then(function(r){
+      if(!r.ok){
+        fontFail(family,url+" -> HTTP "+r.status,r.status!==404);
+        return false;
+      }
+      return r.text().then(function(b64){
+        var f={family:family,name:family,data:b64};
+        return addFont(f).then(function(ok){
+          if(ok)remember(f);else fontFail(family,"font.add refused "+family,true);
+          return ok;
+        });
+      });
+    }).catch(function(e){fontFail(family,url+" -> "+String(e&&e.message||e),true);return false;});
   }
 
   // One family: the local copy first (a page reload keeps nothing in wasm, so
   // the bytes are re-added here), then this app's own `/fonts/<family>`.
   function loadFamily(family){
-    return fontStore("readonly",function(s){return s.get(family);}).catch(function(){return null;})
+    if(fontLoads[family])return fontLoads[family];
+    var job=fontStore("readonly",function(s){return s.get(family);}).catch(function(){return null;})
       .then(function(row){
-        if(row&&row.data)return addFont(row);
-        var url=fontUrl(family);
-        return fetch(url).then(function(r){
-          if(!r.ok){fontFail(family,url+" -> HTTP "+r.status);return false;}
-          return r.text().then(function(b64){
-            var f={family:family,name:family,data:b64};
-            return addFont(f).then(function(ok){
-              if(ok)remember(f);else fontFail(family,"font.add refused "+family);
-              return ok;
-            });
-          });
-        }).catch(function(e){fontFail(family,url+" -> "+String(e&&e.message||e));return false;});
-      });
+        if(row&&row.data){
+          return addFont(row).then(function(ok){return ok?true:fetchAndAdd(family);});
+        }
+        return fetchAndAdd(family);
+      })
+      .then(function(ok){delete fontLoads[family];return ok;},function(e){delete fontLoads[family];throw e;});
+    fontLoads[family]=job;
+    return job;
   }
 
   function loadMissing(a,want){
-    var i=0,loaded=0;
-    return new Promise(function(res){
-      (function next(){
-        if(i>=want.length)return res(loaded);
-        loadFamily(want[i++]).then(function(ok){if(ok)loaded++;}).then(next,next);
-      })();
+    return Promise.all(want.map(function(family){return loadFamily(family);})).then(function(results){
+      var loaded=0;
+      for(var i=0;i<results.length;i++)if(results[i])loaded++;
+      return loaded;
     });
   }
 
   // The fonts of the document just handed over. `done` always runs: a face this
-  // machine does not have must never hold the document hostage.
+  // machine does not have must never hold the document hostage. Each family is
+  // attempted at most once (a 404 is final) so missing designer faces cannot
+  // burn the whole settle window.
   function settleFonts(a,done){
     if(!a||typeof a.execute!=="function")return done();
-    var deadline=Date.now()+4000,quiet=0,QUIET_POLLS=3;
+    var deadline=Date.now()+2500,quiet=0,QUIET_POLLS=3,tried={};
     function poll(){
       if(Date.now()>deadline)return done();
       Promise.resolve().then(function(){return a.execute("font.missing",{});})
@@ -199,13 +280,13 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
           // its empty list is "nothing to say", not "no fonts needed". An app
           // without the flag gets the benefit of the doubt after a second look.
           var undecided=(r&&r.ready===false)||(r&&r.ready===undefined&&!missingNames(r).length&&++quiet<QUIET_POLLS);
-          if(undecided)return setTimeout(poll,100);
-          var want=missingNames(r);
+          if(undecided)return setTimeout(poll,80);
+          var want=missingNames(r).filter(function(f){return !tried[f];});
           if(!want.length)return done();
           quiet=0;
+          for(var i=0;i<want.length;i++)tried[want[i]]=1;
           return loadMissing(a,want).then(function(loaded){
-            // Nothing loadable: a face this machine lacks is no reason to keep
-            // the document waiting.
+            // A successful add can clear aliases from `font.missing` — look again.
             if(loaded)return setTimeout(poll,0);
             return done();
           });
@@ -236,7 +317,7 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
       var el=list[i];
       if(el.hasAttribute(TAGGED))continue;
       el.setAttribute(TAGGED,"1");
-      el.addEventListener(APP+":ready",function(){appReady=true;flush();});
+      el.addEventListener(APP+":ready",function(){appReady=true;flush();hello();});
       el.addEventListener(APP+":save",function(e){
         var d=e.detail||{};
         // The app hands save bytes over as a transferred ArrayBuffer; the host writes a
@@ -245,6 +326,12 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
         var b=d.bytes;
         var bytes=b?(b instanceof Uint8Array?b:new Uint8Array(b)):b;
         post({channel:"acowork",type:"saveFile",name:d.name||"",saveAs:!!d.saveAs,bytes:bytes,id:d.id});
+      });
+      // Craft host protocol: `wordcraft:dirty` / `gridcraft:dirty` / … when
+      // unsaved edits appear or clear. Forward so the shell can guard quit.
+      el.addEventListener(APP+":dirty",function(e){
+        var d=e.detail||{};
+        post({channel:"acowork",type:"dirty",dirty:!!d.dirty});
       });
       el.addEventListener(APP+":failed",function(e){
         post({channel:"acowork",type:"notify",message:String((e.detail||{}).error||"the app reported a failure")});
@@ -396,9 +483,11 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
     if(a&&typeof a.openFile==="function"){
       try{
         a.openFile(p.name,p.bytes);
-        // Acknowledged only once the document's fonts are in, so the host keeps
-        // its loader up and the file is painted once, with the right glyphs.
-        settleFonts(a,function(){finish(p);});
+        // Ack the host immediately — waiting on multi‑MB system TTCs (微软雅黑)
+        // held the splash for seconds. Faces still load in the background; text
+        // redraws once they arrive (font.add refreshes missing_fonts).
+        finish(p);
+        settleFonts(a,function(){});
         return;
       }catch(e){}
     }
@@ -407,7 +496,8 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
     // Sent anyway past the third try: an app that is up but missed the signal
     // still opens the document, and one that is not says `openFailed`.
     dispatchOpen(p);
-    settleFonts(a,function(){finish(p);});
+    finish(p);
+    settleFonts(a,function(){});
   }
 
   function finish(p){
@@ -462,7 +552,7 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
   function flush(){if(pending)attempt(pending);}
 
   try{
-    observed=new MutationObserver(function(){watch();takeover();});
+    observed=new MutationObserver(function(){dropLoading();watch();takeover();});
     observed.observe(document.documentElement,{childList:true,subtree:true});
   }catch(e){}
   watch();
@@ -491,7 +581,9 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
     else if(d.type==="saveFailed")fire("failed",{error:d.error||"save failed",id:d.id});
   });
 
-  hello();
+  // Safety net: never leave the host splash forever if an app never signals.
+  // Do not hello on TrunkApplicationStarted — that is still before the UI paints.
+  setTimeout(function(){hello();},25000);
 })();
 </script>"##;
 

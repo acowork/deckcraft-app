@@ -186,6 +186,7 @@ impl SlideApp {
             status: None,
             opening: None,
             fonts_noted: Default::default(),
+            fonts_missing_since: Default::default(),
             perf: Perf { frame_ms: 0.0, render_ms: 0.0 },
             show_instance: 0,
             eyedropper: None,
@@ -207,6 +208,7 @@ impl SlideApp {
             intake,
             at_exit,
             left: false,
+            web_bytes: HashMap::new(),
         };
         for error in report.section_errors {
             app.notify(format!("{}: {}", error.section, error.message));

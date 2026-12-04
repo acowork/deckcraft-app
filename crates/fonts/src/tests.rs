@@ -474,3 +474,41 @@ fn adding_a_face_bumps_the_render_generation() {
     assert_eq!(db.add_font(include_bytes!("../tests/fixtures/legacy-regular.ttf").to_vec()), 1);
     assert!(generation() > before, "a face was added, so cached renders are stale");
 }
+
+#[test]
+fn gdi_weight_family_strips_regular_and_bold_only() {
+    assert_eq!(gdi_weight_family("Comic Sans MS Bold"), Some(("Comic Sans MS", "Bold")));
+    assert_eq!(gdi_weight_family("Comic Sans MS Regular"), Some(("Comic Sans MS", "Regular")));
+    assert_eq!(gdi_weight_family("Comic Sans MS Bold Italic"), Some(("Comic Sans MS", "Bold Italic")));
+    // ExtraBold is not a plain GDI weight token — variable-font Windows names stay intact.
+    assert_eq!(gdi_weight_family("Montserrat ExtraBold"), None);
+    assert_eq!(gdi_weight_family("方正黑体_GBK"), None);
+}
+
+#[test]
+fn gdi_bold_name_draws_with_the_base_family_after_add() {
+    // comicbd.ttf's name table is family "Comic Sans MS" / style Bold — documents still ask for
+    // "Comic Sans MS Bold". After add, that GDI name must draw and not count as missing.
+    let path = std::path::Path::new(r"C:\Windows\Fonts\comicbd.ttf");
+    if !path.is_file() {
+        return;
+    }
+    let db = FontDb::with_font_dirs(Vec::new());
+    db.set_system_fallback(false);
+    assert!(db.add_font(std::fs::read(path).unwrap()) > 0);
+    assert!(db.has_family("Comic Sans MS"));
+    assert!(!db.has_family("Comic Sans MS Bold"), "TTF does not register a separate Bold family");
+    assert!(db.has_family_for_document("Comic Sans MS Bold"));
+    assert_eq!(db.document_face("Comic Sans MS Bold", "Regular").family, "Comic Sans MS");
+}
+
+#[test]
+fn readding_the_same_bytes_is_readable_zero() {
+    let db = FontDb::with_font_dirs(Vec::new());
+    let bytes = include_bytes!("../tests/fixtures/legacy-regular.ttf").to_vec();
+    assert!(FontDb::faces_in_font_file(&bytes) > 0);
+    assert!(db.add_font(bytes.clone()) > 0);
+    assert_eq!(db.add_font(bytes.clone()), 0);
+    assert!(FontDb::faces_in_font_file(&bytes) > 0);
+    assert_eq!(FontDb::faces_in_font_file(b"not a font"), 0);
+}
