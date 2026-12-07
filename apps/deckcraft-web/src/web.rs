@@ -172,6 +172,7 @@ impl eframe::App for WebShell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Some(bridge) = &self.bridge {
             bridge.open_files(&mut self.app);
+            bridge.apply_host_name(&mut self.app);
         }
         self.app.logic(ctx);
         if let Some(bridge) = &self.bridge {

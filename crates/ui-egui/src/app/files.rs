@@ -310,6 +310,17 @@ impl SlideApp {
     }
 
     pub fn open_path(&mut self, path: &str) -> Result<(), String> {
+        if self.host.files().browser_saves() {
+            if let Some(bytes) = self.web_bytes_for(path) {
+                let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
+                self.session
+                    .execute("file.openBytes", &json!({"name": name, "data": deckcraft_engine::cmd::base64_encode(bytes.as_ref())}))
+                    .map_err(|e| e.to_string())?;
+                self.note_recent(path);
+                return Ok(());
+            }
+            return Err(format!("{path}: on the web, open this file again from File › Open"));
+        }
         let files = self.host.files();
         let loaded = deckcraft_engine::cmd::file::read_presentation_file_with(
             path,
@@ -321,6 +332,38 @@ impl SlideApp {
         self.session.execute("file.adopt", &json!({"path": path, "token": token})).map_err(|e| e.to_string())?;
         self.note_recent(path);
         Ok(())
+    }
+
+    /// Keep `bytes` for a later Recent reopen under `path` (and its file name) on the web.
+    pub(crate) fn remember_web_bytes(&mut self, path: &str, bytes: impl AsRef<[u8]>) {
+        if !self.host.files().browser_saves() {
+            return;
+        }
+        let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(bytes.as_ref());
+        self.web_bytes.insert(path.to_string(), bytes.clone());
+        if let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str())
+            && name != path
+        {
+            self.web_bytes.insert(name.to_string(), bytes);
+        }
+        if self.web_bytes.len() > RECENT_MAX.saturating_mul(2) {
+            let keep: std::collections::HashSet<&str> = self
+                .ui
+                .recent
+                .iter()
+                .flat_map(|p| {
+                    let name = Path::new(p).file_name().and_then(|n| n.to_str());
+                    std::iter::once(p.as_str()).chain(name)
+                })
+                .chain(std::iter::once(path))
+                .chain(Path::new(path).file_name().and_then(|n| n.to_str()))
+                .collect();
+            self.web_bytes.retain(|k, _| keep.contains(k.as_str()));
+        }
+    }
+
+    fn web_bytes_for(&self, path: &str) -> Option<std::sync::Arc<[u8]>> {
+        self.web_bytes.get(path).cloned().or_else(|| Path::new(path).file_name().and_then(|n| n.to_str()).and_then(|name| self.web_bytes.get(name).cloned()))
     }
 
     /// Files the system hands over (the command line, a double-click through the file
@@ -483,6 +526,28 @@ impl SlideApp {
     /// file. The first presentation that opens takes the place of the empty one host mode started
     /// with ([`Self::start_for_host`]), if that one is still open, untitled and unchanged; later
     /// files open beside the others.
+    /// The host stored the presentation under `name`: a Save As renamed it there, or the
+    /// host's library de-duplicated it.
+    ///
+    /// The title bar shows the file's stem ([`DocState::title`]), so the file the document
+    /// points at has to follow — a presentation the page never named has no path to move.
+    pub fn apply_host_name(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let Some(doc) = self.session.active_mut() else { return };
+        match doc.path {
+            Some(_) => doc.path = Some(name.to_string()),
+            None => {
+                doc.title = std::path::Path::new(name)
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+                    .unwrap_or_else(|| name.to_string())
+            }
+        }
+    }
+
     pub fn open_from_host(&mut self, name: Option<&str>, bytes: &[u8]) {
         let blank = self.host_start.filter(|&uid| self.session.documents().iter().any(|d| d.uid == uid && d.path.is_none() && !d.is_dirty()));
         let before = self.session.documents().len();
@@ -636,6 +701,9 @@ impl SlideApp {
         if picture {
             params["picture"] = params["data"].clone();
         }
+        if cmd == "file.openBytes" {
+            self.remember_web_bytes(name, bytes);
+        }
         let result = if cmd == "file.openBytes" || (self.viewing_target(&target) && !captures_shapes(&cmd)) {
             self.session.execute(&cmd, &params).map(|_| ()).map_err(|e| e.to_string())
         } else {
@@ -644,7 +712,11 @@ impl SlideApp {
         match result {
             Err(e) if cmd == "file.openBytes" => self.notify(e),
             Err(e) => self.set_status(e),
-            Ok(()) => {}
+            Ok(()) => {
+                if cmd == "file.openBytes" {
+                    self.note_recent(name);
+                }
+            }
         }
         self.drain_requests();
     }

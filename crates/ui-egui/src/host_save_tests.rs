@@ -56,6 +56,25 @@ fn path(app: &SlideApp) -> Option<String> {
     app.session.active().and_then(|d| d.path.clone())
 }
 
+/// The host renamed the presentation when it stored it (a Save As there, or its library
+/// de-duplicating the name): the title bar reads the file's stem, so it has to move too.
+#[test]
+fn a_host_name_replaces_the_old_one_in_the_title_bar() {
+    let (mut h, _got) = host_app(false);
+    let app = h.state_mut();
+    app.open_from_host(Some("a.pptx"), &pptx(2));
+    assert_eq!(app.session.active().unwrap().title(), "a");
+
+    app.apply_host_name("b.pptx");
+
+    let doc = app.session.active().unwrap();
+    assert_eq!(doc.title(), "b", "the title bar shows the file the host stored");
+    assert_eq!(doc.path.as_deref(), Some("b.pptx"), "and the document's file is that one");
+
+    app.apply_host_name("");
+    assert_eq!(app.session.active().unwrap().title(), "b", "a host that says nothing renames nothing");
+}
+
 /// The bug this prevents: Save of a .pptx the page sent came back as `<name>.pptx`. Save
 /// hands the page the opened file under its own name and format; Save As
 /// says it is a new file and becomes the file the next Save writes.
