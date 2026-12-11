@@ -20,19 +20,26 @@ on:
 permissions:
   contents: write
 
-env:
-  # The packer lives in the ACowork repo; pin the commit, not a branch.
-  ACOWORK_REF: f6bbf34a4720371c49426e18b6713b96aa2f070e
-  # craft-fonts supplies the faces the hosted build embeds (Japanese, Korean,
-  # and the Chinese face subset from this repo's own catalog).
-  CRAFT_FONTS_REF: b076417b5880bd4154bd22f00695b1d28c6bea83
-  TRUNK_VERSION: v0.22.2
-
 jobs:
   macos-aarch64:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+
+      - name: Read the toolchain pins
+        # packaging/acowork/toolchain.env is committed and is the only place the
+        # versions live; reading it here is what keeps this workflow and
+        # packaging/acowork/build-macos.sh on the same toolchain.
+        run: |
+          set -euo pipefail
+          # `|| [ -n "$key" ]` keeps the last line, which may lack a newline.
+          while IFS='=' read -r key value || [ -n "$key" ]; do
+            case "$key" in
+              ''|'#'*) continue ;;
+            esac
+            echo "$key=$value" >> "$GITHUB_ENV"
+          done < packaging/acowork/toolchain.env
+          grep -vE '^[[:space:]]*(#|$)' packaging/acowork/toolchain.env
 
       - name: Read the version
         id: ver
@@ -74,8 +81,8 @@ jobs:
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/craft-fonts"
-          git -C "$RUNNER_TEMP/craft-fonts" remote add origin https://github.com/storytold/craft-fonts.git
-          git -C "$RUNNER_TEMP/craft-fonts" fetch -q --depth 1 origin "$CRAFT_FONTS_REF"
+          git -C "$RUNNER_TEMP/craft-fonts" remote add origin "$FONTS_REPO"
+          git -C "$RUNNER_TEMP/craft-fonts" fetch -q --depth 1 origin "$FONTS_REF"
           git -C "$RUNNER_TEMP/craft-fonts" checkout -q FETCH_HEAD
           test -f "$RUNNER_TEMP/craft-fonts/fonts/manifest.txt"
 
@@ -83,8 +90,8 @@ jobs:
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/acowork"
-          git -C "$RUNNER_TEMP/acowork" remote add origin https://github.com/acowork/acowork.git
-          git -C "$RUNNER_TEMP/acowork" fetch -q --depth 1 origin "$ACOWORK_REF"
+          git -C "$RUNNER_TEMP/acowork" remote add origin "$PACKER_REPO"
+          git -C "$RUNNER_TEMP/acowork" fetch -q --depth 1 origin "$PACKER_REF"
           git -C "$RUNNER_TEMP/acowork" checkout -q FETCH_HEAD
           cargo build --release --manifest-path "$RUNNER_TEMP/acowork/core/Cargo.toml" \
             -p acowork-sign --bin acowork-pack-app
