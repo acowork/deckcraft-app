@@ -1,0 +1,126 @@
+name: acowork-hosted-macos
+
+# Builds the macOS arm64 build of the ACowork hosted package for this app.
+# Same two steps a Windows release runs (packaging/acowork/package.sh, then
+# acowork-pack-app), just on a macOS runner: the staging script picks
+# `macos-aarch64` from `uname` on its own.
+#
+# The run keeps the `.app` as a workflow artifact; ticking `upload` also adds
+# `<app>-<version>-macos-aarch64.app.zip` to the already published
+# `v<version>-acowork` release (same tag, second platform — no new tag).
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "Upload the built .app.zip to the v<version>-acowork release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  # The packer lives in the ACowork repo; pin the commit, not a branch.
+  ACOWORK_REF: f6bbf34a4720371c49426e18b6713b96aa2f070e
+  # craft-fonts supplies the faces the hosted build embeds (Japanese, Korean,
+  # and the Chinese face subset from this repo's own catalog).
+  CRAFT_FONTS_REF: b076417b5880bd4154bd22f00695b1d28c6bea83
+  TRUNK_VERSION: v0.22.2
+
+jobs:
+  macos-aarch64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the version
+        id: ver
+        run: |
+          v=$(awk '/^\[workspace.package\]/{f=1} f&&/^version/{gsub(/[",]/,"");print $3;exit}' Cargo.toml)
+          [ -n "$v" ] || { echo "no workspace version in Cargo.toml" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "version $v"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install trunk
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-aarch64-apple-darwin.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP/bin" trunk
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/trunk" --version
+
+      - name: Install the font subsetter
+        # packaging/acowork/subset-ui-font.py cuts the Chinese interface face down
+        # to the hanzi this app's i18n actually draws; it needs fontTools, which
+        # is not in the runner's Python.
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --upgrade pip fonttools
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/venv/bin/python" -c "import fontTools; print('fontTools', fontTools.version)"
+
+      - name: Check out craft-fonts
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/craft-fonts"
+          git -C "$RUNNER_TEMP/craft-fonts" remote add origin https://github.com/storytold/craft-fonts.git
+          git -C "$RUNNER_TEMP/craft-fonts" fetch -q --depth 1 origin "$CRAFT_FONTS_REF"
+          git -C "$RUNNER_TEMP/craft-fonts" checkout -q FETCH_HEAD
+          test -f "$RUNNER_TEMP/craft-fonts/fonts/manifest.txt"
+
+      - name: Build acowork-pack-app
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/acowork"
+          git -C "$RUNNER_TEMP/acowork" remote add origin https://github.com/acowork/acowork.git
+          git -C "$RUNNER_TEMP/acowork" fetch -q --depth 1 origin "$ACOWORK_REF"
+          git -C "$RUNNER_TEMP/acowork" checkout -q FETCH_HEAD
+          cargo build --release --manifest-path "$RUNNER_TEMP/acowork/core/Cargo.toml" \
+            -p acowork-sign --bin acowork-pack-app
+          "$RUNNER_TEMP/acowork/core/target/release/acowork-pack-app" --help
+
+      - name: Stage the app tree
+        env:
+          WITH_WEB_UI: "1"
+          CRAFT_FONTS_DIR: ${{ runner.temp }}/craft-fonts
+        run: bash packaging/acowork/package.sh
+
+      - name: Pack the .app
+        id: pack
+        run: |
+          set -euo pipefail
+          dir=$(ls -d dist/acowork/*-macos-* | head -1)
+          plat=${dir##*/}; plat=${plat#*-}          # <app>-macos-aarch64 -> macos-aarch64
+          name="$(echo "${dir##*/}" | sed 's/-macos-.*//')-${{ steps.ver.outputs.version }}-$plat.app"
+          "$RUNNER_TEMP/acowork/core/target/release/acowork-pack-app" \
+            --app-dir "$dir" --output "dist/acowork/$name"
+          cp "dist/acowork/$name" "dist/acowork/$name.zip"
+          shasum -a 256 "dist/acowork/$name" "dist/acowork/$name.zip"
+          stat -f '%z bytes' "dist/acowork/$name.zip"
+          echo "asset=$name.zip" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.asset }}
+          path: dist/acowork/${{ steps.pack.outputs.asset }}
+          if-no-files-found: error
+
+      - name: Add the asset to the existing release
+        if: ${{ inputs.upload }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "v${{ steps.ver.outputs.version }}-acowork" \
+            "dist/acowork/${{ steps.pack.outputs.asset }}" \
+            --repo "${{ github.repository }}"
