@@ -24,6 +24,7 @@ die() { echo "error: $*" >&2; exit 1; }
 [ "$(uname -s)" = "Darwin" ] || die "this script is for macOS; on Windows use packaging/acowork/package.ps1"
 xcode-select -p >/dev/null 2>&1 || die "install the Xcode command line tools first: xcode-select --install"
 command -v cargo >/dev/null || die "install Rust first: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+command -v rustup >/dev/null || die "rustup is missing; the wasm target needs it: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
 command -v python3 >/dev/null || die "python3 is missing"
 rustup target add wasm32-unknown-unknown >/dev/null
 
