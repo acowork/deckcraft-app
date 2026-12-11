@@ -8,6 +8,9 @@
 # fetched into one cache directory, default ~/.cache/acowork-build — override
 # with ACOWORK_BUILD_CACHE. Nothing is installed system-wide, so a first run and
 # a hundredth run behave the same.
+#
+# Already have a trunk? TRUNK=/opt/homebrew/bin/trunk reuses it instead of
+# downloading one. Behind a proxy, curl picks up https_proxy on its own.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -21,11 +24,44 @@ set +a
 
 die() { echo "error: $*" >&2; exit 1; }
 
+# A reset connection in the middle of a 20 MB download is normal on a long-haul
+# link; one attempt is not a build step.
+retry() {
+  attempts=$1
+  shift
+  i=1
+  while [ "$i" -le "$attempts" ]; do
+    if "$@"; then return 0; fi
+    echo "   attempt $i/$attempts failed: $*" >&2
+    i=$((i + 1))
+    sleep 3
+  done
+  return 1
+}
+
+# fetch_cached <dir> <repo-url> <ref> <marker-file>
+# Clones on first use and pins the checkout to <ref>. `fetch --depth 1 <sha>` asks
+# for exactly that commit, so a big upstream repo costs one tree, not its history.
+fetch_cached() {
+  dir=$1; repo=$2; ref=$3; marker=$4
+  if [ -f "$dir/$marker" ]; then return 0; fi
+  if [ ! -d "$dir/.git" ]; then
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    git -C "$dir" init -q
+    git -C "$dir" remote add origin "$repo"
+  fi
+  retry 4 git -C "$dir" fetch -q --depth 1 origin "$ref" || die "cannot fetch $ref from $repo"
+  git -C "$dir" checkout -q FETCH_HEAD
+  [ -f "$dir/$marker" ] || die "$repo at $ref has no $marker"
+}
+
 [ "$(uname -s)" = "Darwin" ] || die "this script is for macOS; on Windows use packaging/acowork/package.ps1"
 xcode-select -p >/dev/null 2>&1 || die "install the Xcode command line tools first: xcode-select --install"
 command -v cargo >/dev/null || die "install Rust first: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
 command -v rustup >/dev/null || die "rustup is missing; the wasm target needs it: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
 command -v python3 >/dev/null || die "python3 is missing"
+command -v git >/dev/null || die "git is missing: xcode-select --install"
 rustup target add wasm32-unknown-unknown >/dev/null
 
 mkdir -p "$CACHE/bin"
@@ -37,30 +73,56 @@ esac
 
 # trunk builds the web UI (WITH_WEB_UI=1). Prebuilt binary, not `cargo install`,
 # so a first run is minutes rather than a Rust compile.
-if [ ! -x "$CACHE/bin/trunk" ]; then
-  echo "== fetching trunk $TRUNK_VERSION"
-  curl -sSfL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${TRUNK_TRIPLE}.tar.gz" \
-    | tar xz -C "$CACHE/bin" trunk
+if [ -n "${TRUNK:-}" ]; then
+  [ -x "$TRUNK" ] || die "TRUNK=$TRUNK is not executable"
+  export PATH="$(cd "$(dirname "$TRUNK")" && pwd):$PATH"
+  echo "== using $TRUNK"
 fi
-export PATH="$CACHE/bin:$PATH"
+# An interrupted download leaves a truncated binary behind, which would otherwise
+# look like a working cache on the next run.
+if [ -x "$CACHE/bin/trunk" ] && ! "$CACHE/bin/trunk" --version >/dev/null 2>&1; then
+  echo "== dropping a broken $CACHE/bin/trunk"
+  rm -f "$CACHE/bin/trunk"
+fi
+if ! command -v trunk >/dev/null 2>&1; then
+  TRUNK_URL="https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${TRUNK_TRIPLE}.tar.gz"
+  echo "== fetching trunk $TRUNK_VERSION"
+  tmp="$CACHE/bin/trunk-${TRUNK_TRIPLE}.tar.gz"
+  # -C - resumes a partial file instead of restarting it; gzip -t refuses a
+  # truncated archive, so nothing half-downloaded ever reaches the cache.
+  ok=0
+  for attempt in 1 2 3 4 5; do
+    if curl -fL -C - --connect-timeout 20 --retry 3 --retry-delay 2 --retry-all-errors \
+        -o "$tmp" "$TRUNK_URL" && gzip -t "$tmp" 2>/dev/null; then
+      ok=1
+      break
+    fi
+    echo "   download attempt $attempt failed, retrying" >&2
+    sleep 3
+  done
+  [ "$ok" = 1 ] || die "cannot download $TRUNK_URL (network). Install it yourself with
+       cargo install trunk --locked --version ${TRUNK_VERSION#v}
+   and re-run with TRUNK=\"\$HOME/.cargo/bin/trunk\""
+  tar xz -C "$CACHE/bin" -f "$tmp" trunk
+  rm -f "$tmp"
+  "$CACHE/bin/trunk" --version
+  export PATH="$CACHE/bin:$PATH"
+fi
 
 # subset-ui-font.py needs fontTools, and the system python3 is externally managed
 # (PEP 668) — hence a venv rather than pip install --user.
 if [ ! -x "$CACHE/venv/bin/python" ]; then
   echo "== creating the font-subsetter venv"
   python3 -m venv "$CACHE/venv"
-  "$CACHE/venv/bin/pip" install --quiet --upgrade pip fonttools
+  retry 3 "$CACHE/venv/bin/pip" install --quiet --upgrade pip fonttools \
+    || die "pip could not install fonttools (network); retry, or set https_proxy"
 fi
 export PATH="$CACHE/venv/bin:$PATH"
 python3 -c "import fontTools" >/dev/null || die "fontTools is missing from $CACHE/venv"
 
 if [ -z "${CRAFT_FONTS_DIR:-}" ]; then
-  if [ ! -f "$CACHE/craft-fonts/fonts/manifest.txt" ]; then
-    echo "== fetching craft-fonts $FONTS_REF"
-    [ -d "$CACHE/craft-fonts/.git" ] || git clone -q "$FONTS_REPO" "$CACHE/craft-fonts"
-    git -C "$CACHE/craft-fonts" fetch -q origin "$FONTS_REF"
-    git -C "$CACHE/craft-fonts" checkout -q FETCH_HEAD
-  fi
+  echo "== checking craft-fonts $FONTS_REF"
+  fetch_cached "$CACHE/craft-fonts" "$FONTS_REPO" "$FONTS_REF" fonts/manifest.txt
   CRAFT_FONTS_DIR="$CACHE/craft-fonts"
 fi
 [ -f "$CRAFT_FONTS_DIR/fonts/manifest.txt" ] || die "no fonts/manifest.txt in CRAFT_FONTS_DIR=$CRAFT_FONTS_DIR"
@@ -71,12 +133,8 @@ export CRAFT_FONTS_DIR
 PACKER_ROOT="${ACOWORK_REPO:-$CACHE/acowork}"
 PACKER_BIN="$PACKER_ROOT/core/target/release/acowork-pack-app"
 if [ ! -x "$PACKER_BIN" ]; then
-  if [ ! -d "$PACKER_ROOT/.git" ]; then
-    echo "== fetching the packer at $PACKER_REF"
-    git clone -q "$PACKER_REPO" "$PACKER_ROOT"
-  fi
-  git -C "$PACKER_ROOT" fetch -q origin "$PACKER_REF"
-  git -C "$PACKER_ROOT" checkout -q FETCH_HEAD
+  echo "== fetching the packer at $PACKER_REF"
+  fetch_cached "$PACKER_ROOT" "$PACKER_REPO" "$PACKER_REF" core/Cargo.toml
   echo "== building acowork-pack-app"
   cargo build --release --manifest-path "$PACKER_ROOT/core/Cargo.toml" \
     -p acowork-sign --bin acowork-pack-app
@@ -91,7 +149,8 @@ APP="$(awk -F'"' '/^id *=/{print $2; exit}' "$ROOT/packaging/acowork/app.toml")"
 
 # The macOS package must carry the same app source as the published release, or
 # the two platforms are different programs under one version number. The build
-# driver itself is excluded: it lands after the tag and is not part of the package.
+# driver and its pin file are excluded: they land after the tag and are not part
+# of the package.
 if git -C "$ROOT" rev-parse -q --verify "refs/tags/v$VERSION-acowork" >/dev/null; then
   drift="$(git -C "$ROOT" diff --name-only "v$VERSION-acowork..HEAD" -- . \
     ':(exclude).github' ':(exclude)packaging/acowork/build-macos.sh' \
