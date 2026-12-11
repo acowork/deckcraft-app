@@ -83,9 +83,11 @@ APP="$(awk -F'"' '/^id *=/{print $2; exit}' "$ROOT/packaging/acowork/app.toml")"
 [ -n "$APP" ] || die "no id in packaging/acowork/app.toml"
 
 # The macOS package must carry the same app source as the published release, or
-# the two platforms are different programs under one version number.
+# the two platforms are different programs under one version number. This script
+# itself is excluded: it is the driver, it lands after the tag, and it is not
+# part of the package.
 if git -C "$ROOT" rev-parse -q --verify "refs/tags/v$VERSION-acowork" >/dev/null; then
-  drift="$(git -C "$ROOT" diff --name-only "v$VERSION-acowork..HEAD" -- . ':(exclude).github' || true)"
+  drift="$(git -C "$ROOT" diff --name-only "v$VERSION-acowork..HEAD" -- .     ':(exclude).github' ':(exclude)packaging/acowork/build-macos.sh' || true)"
   if [ -n "$drift" ]; then
     echo "warning: HEAD is not v$VERSION-acowork; the macOS build differs from the published one:" >&2
     echo "$drift" | sed 's/^/   /' >&2
