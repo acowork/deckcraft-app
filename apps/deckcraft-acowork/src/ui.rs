@@ -212,8 +212,9 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
     return base+"/fonts/"+encodeURIComponent(family);
   }
 
-  // HTTP 404 for missing faces is expected — console only. Real transport /
-  // font.add failures still notify the host bar once.
+  // A face that could not be fetched still draws tofu; HTTP 404 is expected for
+  // faces this machine lacks — stay quiet on the host bar (console only). Real
+  // transport / font.add failures still notify once.
   var fontFails={};
   function fontFail(family,why,noisy){
     if(fontFails[family])return;
@@ -257,6 +258,7 @@ const BRIDGE_SCRIPT: &str = r##"<script data-acowork-bridge="2">
     return job;
   }
 
+  // Parallel — serial 404 waits were a large share of cold-open time.
   function loadMissing(a,want){
     return Promise.all(want.map(function(family){return loadFamily(family);})).then(function(results){
       var loaded=0;
