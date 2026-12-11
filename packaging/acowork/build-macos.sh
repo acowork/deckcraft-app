@@ -77,7 +77,10 @@ fi
 
 VERSION="$(awk '/^\[workspace.package\]/{f=1} f&&/^version/{gsub(/[",]/,"");print $3;exit}' "$ROOT/Cargo.toml")"
 [ -n "$VERSION" ] || die "no [workspace.package].version in $ROOT/Cargo.toml"
-APP="$(basename "$ROOT")"; APP="${APP%-app}"
+# The app id comes from this app's own manifest, not from the checkout directory
+# name, so a rename or a differently-named clone cannot silently mislabel the package.
+APP="$(awk -F'"' '/^id *=/{print $2; exit}' "$ROOT/packaging/acowork/app.toml")"
+[ -n "$APP" ] || die "no id in packaging/acowork/app.toml"
 
 # The macOS package must carry the same app source as the published release, or
 # the two platforms are different programs under one version number.
@@ -105,7 +108,9 @@ echo "== checksums (both lines must be identical)"
 shasum -a 256 "$OUT" "$OUT.zip"
 ls -l "$OUT.zip"
 echo "== sanity"
-file "$STAGE/bin/$APP-acowork"
+BINARY="$(awk -F'"' '/^binary *=/{print $2; exit}' "$STAGE/app.toml")"
+[ -n "$BINARY" ] || die "no [process] binary in $STAGE/app.toml"
+file "$STAGE/bin/$BINARY"
 grep -E '^(platforms|entry)' "$STAGE/app.toml"
 
 if [ "${UPLOAD:-0}" = "1" ]; then
