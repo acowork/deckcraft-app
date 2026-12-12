@@ -4,16 +4,21 @@
 #   bash packaging/acowork/build-macos.sh            # build and print the upload command
 #   UPLOAD=1 bash packaging/acowork/build-macos.sh   # build and upload to v<version>-acowork
 #
-# Every dependency is pinned in packaging/acowork/toolchain.env (committed) and
-# fetched into one cache directory, default ~/.cache/acowork-build — override
-# with ACOWORK_BUILD_CACHE. Nothing is installed system-wide, so a first run and
-# a hundredth run behave the same.
+# Local first: whatever is already on this machine is used as it is, and the
+# network is touched only for what is genuinely missing.
+#   trunk      TRUNK=/path/to/trunk, or any trunk on PATH
+#   fontTools  the system python3, if it can import it
+#   fonts      CRAFT_FONTS_DIR, or a craft-fonts checkout next to this one
+#   packer     the ACowork checkout next to this one (ACOWORK_REPO to point away)
+#   cargo      the registry cache, the git db, and the workspace's own target/
+#              — the git dependencies are pre-seeded with a shallow fetch of the
+#              one pinned commit instead of cargo's full-history clone.
+# Only the version pins come from packaging/acowork/toolchain.env. Nothing large
+# is vendored: the pins are commits, so the build stays reproducible.
 #
-# Already have a trunk? TRUNK=/opt/homebrew/bin/trunk reuses it instead of
-# downloading one. Behind a proxy, curl picks up https_proxy on its own.
-#
-# The packer (acowork-pack-app) is built from your local ACowork checkout, never
-# cloned: ACOWORK_REPO=/path/to/ACowork. Fonts likewise: CRAFT_FONTS_DIR=... .
+# Versions live in packaging/acowork/toolchain.env; fetched things land in
+# ~/.cache/acowork-build (ACOWORK_BUILD_CACHE to move it). Behind a proxy, curl
+# and git pick up https_proxy on their own.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -57,6 +62,44 @@ fetch_cached() {
   retry 4 git -C "$dir" fetch -q --depth 1 origin "$ref" || die "cannot fetch $ref from $repo"
   git -C "$dir" checkout -q FETCH_HEAD
   [ -f "$dir/$marker" ] || die "$repo at $ref has no $marker"
+}
+
+# cargo clones a git dependency's whole history and starts over when the link
+# drops — craft-libs alone is 133k objects. The commit cargo needs is pinned in
+# Cargo.lock, so when the local git db exists but lacks it, fetch that one commit
+# shallowly instead of letting cargo re-clone everything.
+seed_git_deps() {
+  [ -f "$ROOT/Cargo.lock" ] || return 0
+  db_root="${CARGO_HOME:-$HOME/.cargo}/git/db"
+  while read -r url sha; do
+    name="$(basename "$url")"
+    name="${name%.git}"
+    db="$(ls -d "$db_root/$name"-* 2>/dev/null | head -1)"
+    if [ -z "$db" ]; then
+      echo "   $name: no local copy yet, cargo clones it on this first build"
+      continue
+    fi
+    if git -C "$db" cat-file -e "$sha^{commit}" 2>/dev/null; then
+      echo "   $name: $sha already local"
+      continue
+    fi
+    echo "   $name: fetching just $sha"
+    if retry 3 git -C "$db" fetch -q --no-tags --force --update-head-ok --depth 1 \
+         "$url" "+$sha:refs/commit/$sha"; then
+      echo "   $name: ok"
+    elif retry 2 git -C "$db" fetch -q --no-tags --force --update-head-ok \
+         "$url" "+$sha:refs/commit/$sha"; then
+      echo "   $name: ok (fell back to a full fetch)"
+    else
+      die "cannot fetch $name at $sha from $url — check the proxy, then re-run"
+    fi
+  done < <(awk '/^source = "git\+/ {
+                line = $0
+                sub(/^source = "git\+/, "", line)
+                sub(/"$/, "", line)
+                n = split(line, p, "#")
+                print p[1], p[n]
+              }' "$ROOT/Cargo.lock" | sed 's/?[^ ]* / /' | sort -u)
 }
 
 [ "$(uname -s)" = "Darwin" ] || die "this script is for macOS; on Windows use packaging/acowork/package.ps1"
@@ -112,22 +155,35 @@ if ! command -v trunk >/dev/null 2>&1; then
   export PATH="$CACHE/bin:$PATH"
 fi
 
-# subset-ui-font.py needs fontTools, and the system python3 is externally managed
-# (PEP 668) — hence a venv rather than pip install --user.
-if [ ! -x "$CACHE/venv/bin/python" ]; then
-  echo "== creating the font-subsetter venv"
-  python3 -m venv "$CACHE/venv"
-  retry 3 "$CACHE/venv/bin/pip" install --quiet --upgrade pip fonttools \
-    || die "pip could not install fonttools (network); retry, or set https_proxy"
+# subset-ui-font.py needs fontTools. Use the python3 already on the machine when
+# it can import it; only fall back to a venv (the system python3 is externally
+# managed on macOS, PEP 668, so pip install --user is not an option).
+if ! python3 -c "import fontTools" >/dev/null 2>&1; then
+  if [ ! -x "$CACHE/venv/bin/python" ]; then
+    echo "== creating the font-subsetter venv"
+    python3 -m venv "$CACHE/venv"
+    retry 3 "$CACHE/venv/bin/pip" install --quiet --upgrade pip fonttools \
+      || die "pip could not install fonttools (network); retry, or set https_proxy"
+  fi
+  export PATH="$CACHE/venv/bin:$PATH"
+  python3 -c "import fontTools" >/dev/null || die "fontTools is missing from $CACHE/venv"
 fi
-export PATH="$CACHE/venv/bin:$PATH"
-python3 -c "import fontTools" >/dev/null || die "fontTools is missing from $CACHE/venv"
 
+# Fonts: a checkout you already have beats a download. CRAFT_FONTS_DIR wins, then
+# the cache, then a craft-fonts directory beside this checkout.
 if [ -z "${CRAFT_FONTS_DIR:-}" ]; then
-  echo "== checking craft-fonts $FONTS_REF"
+  for cand in "$CACHE/craft-fonts" "$ROOT/../craft-fonts" "$HOME/craft-fonts" \
+              "$HOME/projects/tranxon/craft-fonts" "$HOME/dev/craft-fonts" \
+              "$HOME/src/craft-fonts"; do
+    if [ -f "$cand/fonts/manifest.txt" ]; then CRAFT_FONTS_DIR="$cand"; break; fi
+  done
+fi
+if [ -z "${CRAFT_FONTS_DIR:-}" ]; then
+  echo "== craft-fonts is not here; fetching $FONTS_REF"
   fetch_cached "$CACHE/craft-fonts" "$FONTS_REPO" "$FONTS_REF" fonts/manifest.txt
   CRAFT_FONTS_DIR="$CACHE/craft-fonts"
 fi
+echo "== fonts from $CRAFT_FONTS_DIR"
 [ -f "$CRAFT_FONTS_DIR/fonts/manifest.txt" ] || die "no fonts/manifest.txt in CRAFT_FONTS_DIR=$CRAFT_FONTS_DIR"
 export CRAFT_FONTS_DIR
 
@@ -206,6 +262,8 @@ if git -C "$ROOT" rev-parse -q --verify "refs/tags/v$VERSION-acowork" >/dev/null
 fi
 
 echo "== $APP $VERSION $PLATFORM"
+echo "== git dependencies"
+seed_git_deps
 WITH_WEB_UI=1 bash "$ROOT/packaging/acowork/package.sh"
 
 STAGE="$ROOT/dist/acowork/$APP-$PLATFORM"
