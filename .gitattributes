@@ -1,1 +1,16 @@
-craft-i18n.rev text eol=lf
+# A shell script with CRLF line endings does not run on macOS: bash reads
+# `set -euo pipefail\r` and answers "invalid option name". Pin the types that are
+# executed or parsed to LF, whatever the checkout machine's autocrlf says.
+*.sh    text eol=lf
+*.py    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.toml  text eol=lf
+*.rev   text eol=lf
+
+# Image payloads keep whatever bytes they have.
+*.tiff  binary
+*.png   binary
+*.ico   binary
+*.icns  binary
+*.DS_Store binary
