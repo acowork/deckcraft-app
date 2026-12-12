@@ -319,9 +319,9 @@ echo "== $APP $VERSION $PLATFORM"
 # A CRLF script fails at its second line with "invalid option name", which reads
 # like a bash problem rather than a line-ending one.
 for script in "$ROOT/packaging/acowork/package.sh" "$ROOT/packaging/acowork/subset-ui-font.py"; do
-  if [ -f "$script" ] && [ "$(tr -cd '' < "$script" | wc -c)" -gt 0 ]; then
+  if [ -f "$script" ] && [ "$(tr -cd '\r' < "$script" | wc -c)" -gt 0 ]; then
     die "$script has CRLF line endings; bash and python3 need LF here.
-   Fix: sed -i '' 's/$//' \"$script\"   (or re-checkout: git rm --cached -q \"$script\" && git checkout -- \"$script\")"
+   Fix: perl -pi -e 's/\r$//' \"$script\"   (or re-checkout: git rm --cached -q \"$script\" && git checkout -- \"$script\")"
   fi
 done
 
