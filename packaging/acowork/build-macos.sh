@@ -264,6 +264,29 @@ fi
 echo "== $APP $VERSION $PLATFORM"
 echo "== git dependencies"
 seed_git_deps
+
+# trunk downloads the wasm-bindgen CLI from GitHub releases, the one host this
+# build cannot count on. Build the exact version Cargo.lock asks for from
+# crates.io instead, into its own directory so two apps on different versions do
+# not overwrite each other's binary.
+WB_VERSION="$(awk '/^name = "wasm-bindgen"$/ { f=1; next } f && /^version = "/ { gsub(/[",]/,""); print $3; exit }' "$ROOT/Cargo.lock")"
+if [ -n "$WB_VERSION" ]; then
+  if command -v wasm-bindgen >/dev/null 2>&1 \
+     && wasm-bindgen --version 2>/dev/null | grep -q " $WB_VERSION\$"; then
+    echo "== wasm-bindgen $WB_VERSION already on PATH"
+  else
+    WB_ROOT="$CACHE/wasm-bindgen-$WB_VERSION"
+    if [ ! -x "$WB_ROOT/bin/wasm-bindgen" ]; then
+      echo "== building wasm-bindgen-cli $WB_VERSION from crates.io"
+      cargo install wasm-bindgen-cli --version "$WB_VERSION" --root "$WB_ROOT" --locked \
+        || cargo install wasm-bindgen-cli --version "$WB_VERSION" --root "$WB_ROOT" \
+        || die "cannot install wasm-bindgen-cli $WB_VERSION"
+    fi
+    export PATH="$WB_ROOT/bin:$PATH"
+  fi
+  wasm-bindgen --version
+fi
+
 WITH_WEB_UI=1 bash "$ROOT/packaging/acowork/package.sh"
 
 STAGE="$ROOT/dist/acowork/$APP-$PLATFORM"
