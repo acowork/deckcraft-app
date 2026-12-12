@@ -237,9 +237,12 @@ if [ -f "$ROOT/craft-i18n.rev" ]; then
 fi
 
 # The .app container is written by acowork-pack-app, which ships in the ACowork
-# repo — the checkout you already have. It is never cloned from the network here:
-# point ACOWORK_REPO at that checkout, or already have a built binary and point
-# ACOWORK_PACK_APP at it.
+# repo — the checkout you already have, built at whatever commit it is on. There
+# is no version to keep in sync here: the commit actually used is printed and
+# written next to the artifact, so the release stays traceable without pinning the
+# script to someone else's history. PACKER_STRICT=1 builds the commit in
+# toolchain.env instead (that is CI's job, not a local build's),
+# ACOWORK_PACK_APP=/path/to/binary skips the build entirely.
 PACKER_BIN="${ACOWORK_PACK_APP:-}"
 if [ -z "$PACKER_BIN" ] || [ ! -x "$PACKER_BIN" ]; then
   PACKER_ROOT="${ACOWORK_REPO:-}"
@@ -256,35 +259,36 @@ if [ -z "$PACKER_BIN" ] || [ ! -x "$PACKER_BIN" ]; then
     die "no ACowork checkout next to this one ($ROOT/../ACowork).
    Point ACOWORK_REPO at yours:
        ACOWORK_REPO=/path/to/ACowork bash packaging/acowork/build-macos.sh
-   no checkout yet? git clone $PACKER_REPO ~/ACowork
-   the packer is built from $PACKER_REF, so that checkout must have that commit."
+   no checkout yet? git clone $PACKER_REPO ~/ACowork"
   fi
   PACKER_ROOT="$(cd "$PACKER_ROOT" && pwd)"
-  echo "== packer from $PACKER_ROOT"
 
-  # Build the pinned commit in a detached worktree under the cache: same bytes as
-  # the release build, without touching the branch you are working on. Cargo's
-  # target dir lives in the cache too, so nothing is written into your checkout.
-  if git -C "$PACKER_ROOT" cat-file -e "$PACKER_REF^{commit}" 2>/dev/null; then
+  if [ "${PACKER_STRICT:-0}" = "1" ]; then
+    git -C "$PACKER_ROOT" cat-file -e "$PACKER_REF^{commit}" 2>/dev/null \
+      || die "$PACKER_ROOT has no commit $PACKER_REF; fetch it, or drop PACKER_STRICT"
+    # A detached worktree at the pinned commit: the release build's packer, without
+    # touching the branch being worked on.
     PACKER_SRC="$CACHE/packer-$PACKER_REF"
     if [ ! -f "$PACKER_SRC/core/Cargo.toml" ]; then
       git -C "$PACKER_ROOT" worktree prune
       rm -rf "$PACKER_SRC"
       git -C "$PACKER_ROOT" worktree add -q --detach "$PACKER_SRC" "$PACKER_REF"
     fi
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$CACHE/packer-target}"
   else
-    echo "warning: $PACKER_ROOT has no commit $PACKER_REF" >&2
-    echo "   it is on $(git -C "$PACKER_ROOT" rev-parse --short HEAD 2>/dev/null || echo '?')" >&2
-    [ "${ALLOW_PACKER_DRIFT:-0}" = "1" ] \
-      || die "fetch that commit (git -C \"$PACKER_ROOT\" fetch origin) or set ALLOW_PACKER_DRIFT=1 to build the packer from HEAD"
     PACKER_SRC="$PACKER_ROOT"
   fi
 
-  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$CACHE/packer-target}"
+  PACKER_COMMIT="$(git -C "$PACKER_SRC" rev-parse --short HEAD 2>/dev/null || echo '?')"
+  echo "== packer from $PACKER_SRC @ $PACKER_COMMIT"
   echo "== building acowork-pack-app"
   cargo build --release --manifest-path "$PACKER_SRC/core/Cargo.toml" \
     -p acowork-sign --bin acowork-pack-app
-  PACKER_BIN="$CARGO_TARGET_DIR/release/acowork-pack-app"
+  # Ask cargo where the binary landed: the checkout may set its own target dir.
+  PACKER_TARGET="$(cargo metadata --format-version 1 --no-deps \
+    --manifest-path "$PACKER_SRC/core/Cargo.toml" \
+    | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
+  PACKER_BIN="$PACKER_TARGET/release/acowork-pack-app"
   [ -x "$PACKER_BIN" ] || die "acowork-pack-app was not produced at $PACKER_BIN"
 fi
 
@@ -354,6 +358,26 @@ BINARY="$(awk -F'"' '/^binary *=/{print $2; exit}' "$STAGE/app.toml")"
 [ -n "$BINARY" ] || die "no [process] binary in $STAGE/app.toml"
 file "$STAGE/bin/$BINARY"
 grep -E '^(platforms|entry)' "$STAGE/app.toml"
+
+# What this artifact was built from, recorded next to it. Nothing here has to be
+# kept in sync by hand: the commits are read from the checkouts that were used, so
+# the release can always be traced back — that is the alternative to pinning every
+# dependency's version inside this script.
+PROV="$OUT.provenance.txt"
+{
+  echo "app          $APP $VERSION @ $(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo '?')"
+  echo "platform     $PLATFORM"
+  echo "packer       ${PACKER_COMMIT:-prebuilt} ($PACKER_BIN)"
+  echo "fonts        $(git -C "$CRAFT_FONTS_DIR" rev-parse HEAD 2>/dev/null || echo 'not a git checkout') ($CRAFT_FONTS_DIR)"
+  if [ -n "${CRAFT_I18N_DIR:-}" ]; then
+    echo "i18n         $(git -C "$CRAFT_I18N_DIR" rev-parse HEAD 2>/dev/null || echo 'not a git checkout') ($CRAFT_I18N_DIR)"
+  fi
+  echo "trunk        $TRUNK_VERSION"
+  echo "wasm-bindgen ${WB_VERSION:-unknown}"
+  echo "zip          $(shasum -a 256 "$OUT.zip" | awk '{print $1}')"
+} > "$PROV"
+echo "== provenance ($PROV)"
+sed 's/^/   /' "$PROV"
 
 if [ "${UPLOAD:-0}" = "1" ]; then
   command -v gh >/dev/null || die "gh is not installed (brew install gh), cannot upload"
