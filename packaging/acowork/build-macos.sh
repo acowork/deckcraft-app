@@ -20,6 +20,9 @@
 # ~/.cache/acowork-build (ACOWORK_BUILD_CACHE to move it). Behind a proxy, curl
 # and git pick up https_proxy on their own.
 set -euo pipefail
+# A bare `set -e` exit prints nothing, which looks like a build that produced no
+# package for no reason. Name the command that failed instead.
+trap 'code=$?; echo "error: \"$BASH_COMMAND\" failed (exit $code) at line $LINENO" >&2' ERR
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CACHE="${ACOWORK_BUILD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/acowork-build}"
@@ -74,9 +77,12 @@ seed_git_deps() {
   while read -r url sha; do
     name="$(basename "$url")"
     name="${name%.git}"
-    db="$(ls -d "$db_root/$name"-* 2>/dev/null | head -1)"
+    # No match is the normal "not cached yet" answer, not a failure: without the
+    # `|| true` the pipefail + errexit pair would end the script right here, with
+    # no message at all.
+    db="$(ls -d "$db_root/$name"-* 2>/dev/null | head -1 || true)"
     if [ -z "$db" ]; then
-      echo "   $name: no local copy yet, cargo clones it on this first build"
+      echo "   $name: not local yet — cargo clones it during this build (one time)"
       continue
     fi
     if git -C "$db" cat-file -e "$sha^{commit}" 2>/dev/null; then
