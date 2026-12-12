@@ -86,6 +86,20 @@ jobs:
           git -C "$RUNNER_TEMP/craft-fonts" checkout -q FETCH_HEAD
           test -f "$RUNNER_TEMP/craft-fonts/fonts/manifest.txt"
 
+      - name: Check out craft-i18n
+        # pdfcraft and wordcraft embed their interface catalogs from craft-i18n,
+        # pinned by craft-i18n.rev. Apps without that file skip this step.
+        if: hashFiles('craft-i18n.rev') != ''
+        run: |
+          set -euo pipefail
+          rev="$(tr -d '[:space:]' < craft-i18n.rev)"
+          git init -q "$RUNNER_TEMP/craft-i18n"
+          git -C "$RUNNER_TEMP/craft-i18n" remote add origin "$I18N_REPO"
+          git -C "$RUNNER_TEMP/craft-i18n" fetch -q --depth 1 origin "$rev"
+          git -C "$RUNNER_TEMP/craft-i18n" checkout -q FETCH_HEAD
+          test -d "$RUNNER_TEMP/craft-i18n/language-data"
+          echo "CRAFT_I18N_DIR=$RUNNER_TEMP/craft-i18n" >> "$GITHUB_ENV"
+
       - name: Build acowork-pack-app
         run: |
           set -euo pipefail

@@ -9,6 +9,7 @@
 #   trunk      TRUNK=/path/to/trunk, or any trunk on PATH
 #   fontTools  the system python3, if it can import it
 #   fonts      CRAFT_FONTS_DIR, or a craft-fonts checkout next to this one
+#   catalogs   CRAFT_I18N_DIR, or a craft-i18n checkout next to this one
 #   packer     the ACowork checkout next to this one (ACOWORK_REPO to point away)
 #   cargo      the registry cache, the git db, and the workspace's own target/
 #              — the git dependencies are pre-seeded with a shallow fetch of the
@@ -192,6 +193,48 @@ fi
 echo "== fonts from $CRAFT_FONTS_DIR"
 [ -f "$CRAFT_FONTS_DIR/fonts/manifest.txt" ] || die "no fonts/manifest.txt in CRAFT_FONTS_DIR=$CRAFT_FONTS_DIR"
 export CRAFT_FONTS_DIR
+
+# pdfcraft and wordcraft embed their interface catalogs from craft-i18n, pinned by
+# craft-i18n.rev in this repo (the apps without that file ignore all of this).
+# A checkout already on the machine is preferred; if it sits on another commit but
+# has the pinned one, a detached worktree gives us that commit without touching it.
+if [ -f "$ROOT/craft-i18n.rev" ]; then
+  I18N_REV="$(tr -d '[:space:]' < "$ROOT/craft-i18n.rev")"
+  if [ -z "${CRAFT_I18N_DIR:-}" ]; then
+    for cand in "$ROOT/../craft-i18n" "$HOME/craft-i18n" \
+                "$HOME/projects/tranxon/craft-i18n" "$HOME/dev/craft-i18n" \
+                "$HOME/src/craft-i18n" "$CACHE/craft-i18n"; do
+      if [ -d "$cand" ]; then CRAFT_I18N_DIR="$cand"; break; fi
+    done
+  fi
+  if [ -z "${CRAFT_I18N_DIR:-}" ]; then
+    echo "== craft-i18n is not here; fetching ${I18N_REV:0:8}"
+    fetch_cached "$CACHE/craft-i18n" "$I18N_REPO" "$I18N_REV" ATTRIBUTION.md
+    CRAFT_I18N_DIR="$CACHE/craft-i18n"
+  fi
+  i18n_head="$(git -C "$CRAFT_I18N_DIR" rev-parse HEAD 2>/dev/null || true)"
+  if [ "$i18n_head" != "$I18N_REV" ]; then
+    if [ -n "$i18n_head" ] \
+       && ! git -C "$CRAFT_I18N_DIR" cat-file -e "$I18N_REV^{commit}" 2>/dev/null; then
+      echo "== $CRAFT_I18N_DIR has no $I18N_REV; fetching just that commit"
+      retry 3 git -C "$CRAFT_I18N_DIR" fetch -q --no-tags --depth 1 origin "$I18N_REV" || true
+    fi
+    if git -C "$CRAFT_I18N_DIR" cat-file -e "$I18N_REV^{commit}" 2>/dev/null; then
+      I18N_WT="$CACHE/craft-i18n-$I18N_REV"
+      if [ ! -f "$I18N_WT/ATTRIBUTION.md" ]; then
+        git -C "$CRAFT_I18N_DIR" worktree prune
+        rm -rf "$I18N_WT"
+        git -C "$CRAFT_I18N_DIR" worktree add -q --detach "$I18N_WT" "$I18N_REV"
+      fi
+      echo "== i18n at the pinned ${I18N_REV:0:8} (worktree of $CRAFT_I18N_DIR)"
+      CRAFT_I18N_DIR="$I18N_WT"
+    else
+      echo "warning: craft-i18n is at ${i18n_head:0:8}, this app pins ${I18N_REV:0:8}" >&2
+    fi
+  fi
+  echo "== i18n from $CRAFT_I18N_DIR"
+  export CRAFT_I18N_DIR
+fi
 
 # The .app container is written by acowork-pack-app, which ships in the ACowork
 # repo — the checkout you already have. It is never cloned from the network here:
