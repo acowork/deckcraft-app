@@ -300,13 +300,13 @@ APP="$(awk -F'"' '/^id *=/{print $2; exit}' "$ROOT/packaging/acowork/app.toml")"
 [ -n "$APP" ] || die "no id in packaging/acowork/app.toml"
 
 # The macOS package must carry the same app source as the published release, or
-# the two platforms are different programs under one version number. The build
-# driver and its pin file are excluded: they land after the tag and are not part
-# of the package.
+# the two platforms are different programs under one version number. Only source
+# counts: the build plumbing, the CI workflow and the line-ending policy all land
+# after the tag by design and none of them is inside the package, so repairing a
+# build script never reads as source drift.
 if git -C "$ROOT" rev-parse -q --verify "refs/tags/v$VERSION-acowork" >/dev/null; then
   drift="$(git -C "$ROOT" diff --name-only "v$VERSION-acowork..HEAD" -- . \
-    ':(exclude).github' ':(exclude)packaging/acowork/build-macos.sh' \
-    ':(exclude)packaging/acowork/toolchain.env' || true)"
+    ':(exclude).github' ':(exclude).gitattributes' ':(exclude)packaging/acowork' || true)"
   if [ -n "$drift" ]; then
     echo "warning: HEAD is not v$VERSION-acowork; this build differs from the published one:" >&2
     echo "$drift" | sed 's/^/   /' >&2
