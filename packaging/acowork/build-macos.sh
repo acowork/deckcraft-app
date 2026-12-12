@@ -11,6 +11,9 @@
 #
 # Already have a trunk? TRUNK=/opt/homebrew/bin/trunk reuses it instead of
 # downloading one. Behind a proxy, curl picks up https_proxy on its own.
+#
+# The packer (acowork-pack-app) is built from your local ACowork checkout, never
+# cloned: ACOWORK_REPO=/path/to/ACowork. Fonts likewise: CRAFT_FONTS_DIR=... .
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -129,15 +132,55 @@ fi
 export CRAFT_FONTS_DIR
 
 # The .app container is written by acowork-pack-app, which ships in the ACowork
-# repo. Point ACOWORK_REPO at an existing checkout to reuse it instead.
-PACKER_ROOT="${ACOWORK_REPO:-$CACHE/acowork}"
-PACKER_BIN="$PACKER_ROOT/core/target/release/acowork-pack-app"
-if [ ! -x "$PACKER_BIN" ]; then
-  echo "== fetching the packer at $PACKER_REF"
-  fetch_cached "$PACKER_ROOT" "$PACKER_REPO" "$PACKER_REF" core/Cargo.toml
+# repo — the checkout you already have. It is never cloned from the network here:
+# point ACOWORK_REPO at that checkout, or already have a built binary and point
+# ACOWORK_PACK_APP at it.
+PACKER_BIN="${ACOWORK_PACK_APP:-}"
+if [ -z "$PACKER_BIN" ] || [ ! -x "$PACKER_BIN" ]; then
+  PACKER_ROOT="${ACOWORK_REPO:-}"
+  if [ -z "$PACKER_ROOT" ]; then
+    # Sibling checkout first: ACowork/ sits next to <app>-app/ in the same
+    # parent directory, so a normal layout needs no configuration at all.
+    for cand in "$ROOT/../ACowork" "$ROOT/../acowork" \
+                "$HOME/projects/tranxon/ACowork" "$HOME/ACowork" \
+                "$HOME/dev/ACowork" "$HOME/src/ACowork"; do
+      if [ -f "$cand/core/Cargo.toml" ]; then PACKER_ROOT="$cand"; break; fi
+    done
+  fi
+  if [ -z "$PACKER_ROOT" ] || [ ! -f "$PACKER_ROOT/core/Cargo.toml" ]; then
+    die "no ACowork checkout next to this one ($ROOT/../ACowork).
+   Point ACOWORK_REPO at yours:
+       ACOWORK_REPO=/path/to/ACowork bash packaging/acowork/build-macos.sh
+   no checkout yet? git clone $PACKER_REPO ~/ACowork
+   the packer is built from $PACKER_REF, so that checkout must have that commit."
+  fi
+  PACKER_ROOT="$(cd "$PACKER_ROOT" && pwd)"
+  echo "== packer from $PACKER_ROOT"
+
+  # Build the pinned commit in a detached worktree under the cache: same bytes as
+  # the release build, without touching the branch you are working on. Cargo's
+  # target dir lives in the cache too, so nothing is written into your checkout.
+  if git -C "$PACKER_ROOT" cat-file -e "$PACKER_REF^{commit}" 2>/dev/null; then
+    PACKER_SRC="$CACHE/packer-$PACKER_REF"
+    if [ ! -f "$PACKER_SRC/core/Cargo.toml" ]; then
+      git -C "$PACKER_ROOT" worktree prune
+      rm -rf "$PACKER_SRC"
+      git -C "$PACKER_ROOT" worktree add -q --detach "$PACKER_SRC" "$PACKER_REF"
+    fi
+  else
+    echo "warning: $PACKER_ROOT has no commit $PACKER_REF" >&2
+    echo "   it is on $(git -C "$PACKER_ROOT" rev-parse --short HEAD 2>/dev/null || echo '?')" >&2
+    [ "${ALLOW_PACKER_DRIFT:-0}" = "1" ] \
+      || die "fetch that commit (git -C \"$PACKER_ROOT\" fetch origin) or set ALLOW_PACKER_DRIFT=1 to build the packer from HEAD"
+    PACKER_SRC="$PACKER_ROOT"
+  fi
+
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$CACHE/packer-target}"
   echo "== building acowork-pack-app"
-  cargo build --release --manifest-path "$PACKER_ROOT/core/Cargo.toml" \
+  cargo build --release --manifest-path "$PACKER_SRC/core/Cargo.toml" \
     -p acowork-sign --bin acowork-pack-app
+  PACKER_BIN="$CARGO_TARGET_DIR/release/acowork-pack-app"
+  [ -x "$PACKER_BIN" ] || die "acowork-pack-app was not produced at $PACKER_BIN"
 fi
 
 VERSION="$(awk '/^\[workspace.package\]/{f=1} f&&/^version/{gsub(/[",]/,"");print $3;exit}' "$ROOT/Cargo.toml")"
