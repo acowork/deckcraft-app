@@ -172,7 +172,12 @@ jobs:
           [ -n "$packer" ] || { echo "no acowork-pack-app was built" >&2; exit 1; }
           "$packer" --app-dir "$dir" --output "dist/acowork/$name"
           cp "dist/acowork/$name" "dist/acowork/$name.zip"
-          shasum -a 256 "dist/acowork/$name" "dist/acowork/$name.zip"
+          # macOS has shasum, the Linux and Windows shells have sha256sum.
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "dist/acowork/$name" "dist/acowork/$name.zip"
+          else
+            shasum -a 256 "dist/acowork/$name" "dist/acowork/$name.zip"
+          fi
           echo "$(wc -c < "dist/acowork/$name.zip") bytes"
           echo "asset=$name.zip" >> "$GITHUB_OUTPUT"
 
