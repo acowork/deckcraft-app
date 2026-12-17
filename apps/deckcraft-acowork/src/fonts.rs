@@ -94,8 +94,9 @@ fn font_dirs() -> Vec<PathBuf> {
     {
         let mut out = vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")];
         if let Some(home) = std::env::var_os("HOME") {
-            out.push(PathBuf::from(home).join(".fonts"));
-            out.push(PathBuf::from(home).join(".local/share/fonts"));
+            let home = PathBuf::from(home);
+            out.push(home.join(".fonts"));
+            out.push(home.join(".local/share/fonts"));
         }
         out
     }
