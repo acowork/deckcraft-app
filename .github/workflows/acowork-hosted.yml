@@ -68,10 +68,11 @@ jobs:
           . packaging/acowork/toolchain.env
           mkdir -p "$RUNNER_TEMP/bin"
           base="https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${{ matrix.trunk_triple }}"
-          # The Windows asset is a .zip; the other two are .tar.gz.
+          # The Windows asset is a .zip; the other two are .tar.gz. Git Bash has no
+          # unzip, but Windows' own bsdtar reads a zip.
           if [ "$RUNNER_OS" = "Windows" ]; then
             curl -sSfL "$base.zip" -o "$RUNNER_TEMP/trunk.zip"
-            unzip -q "$RUNNER_TEMP/trunk.zip" -d "$RUNNER_TEMP/bin"
+            "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$RUNNER_TEMP/trunk.zip" -C "$RUNNER_TEMP/bin"
             trunk_bin="$RUNNER_TEMP/bin/trunk.exe"
           else
             curl -sSfL "$base.tar.gz" | tar xz -C "$RUNNER_TEMP/bin"
