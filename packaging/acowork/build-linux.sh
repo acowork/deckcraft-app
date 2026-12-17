@@ -9,7 +9,7 @@
 # `ui/` half is wasm — identical bytes on every platform — so this script never
 # builds it. Where `ui/` comes from, in order:
 #   UI_ARCHIVE=/path/to/any-platform.app(.zip)   — unzipped, its ui/ is used as is
-#   ~/.cache/acowork-build/<app>-ui-<version>-windows-x86_64.app.zip (macos-aarch64 too)
+#   ~/.cache/acowork-build/<app>-<version>-windows-x86_64.app.zip (macos-aarch64 too)
 #                                                — a copy you dropped there
 #   the GitHub release for v<version>-acowork    — downloaded into that cache
 # No trunk, no craft-fonts, no craft-i18n
@@ -68,7 +68,7 @@ VERSION="$(awk '/^\[workspace.package\]/{f=1} f&&/^version/{gsub(/[",]/,"");prin
 if [ -z "${UI_ARCHIVE:-}" ]; then
   mkdir -p "$CACHE"
   for p in windows-x86_64 macos-aarch64; do
-    cached="$CACHE/$APP-ui-$VERSION-$p.app.zip"
+    cached="$CACHE/$APP-$VERSION-$p.app.zip"
     # A copy dropped here by hand beats the download (no GitHub reachable?).
     if [ -f "$cached" ] && unzip -tq "$cached" >/dev/null 2>&1; then
       echo "== reusing $cached for its ui/"
