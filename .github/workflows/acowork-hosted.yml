@@ -67,10 +67,18 @@ jobs:
           set -euo pipefail
           . packaging/acowork/toolchain.env
           mkdir -p "$RUNNER_TEMP/bin"
-          curl -sSfL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${{ matrix.trunk_triple }}.tar.gz" \
-            | tar xz -C "$RUNNER_TEMP/bin"
+          base="https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${{ matrix.trunk_triple }}"
+          # The Windows asset is a .zip; the other two are .tar.gz.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            curl -sSfL "$base.zip" -o "$RUNNER_TEMP/trunk.zip"
+            unzip -q "$RUNNER_TEMP/trunk.zip" -d "$RUNNER_TEMP/bin"
+            trunk_bin="$RUNNER_TEMP/bin/trunk.exe"
+          else
+            curl -sSfL "$base.tar.gz" | tar xz -C "$RUNNER_TEMP/bin"
+            trunk_bin="$RUNNER_TEMP/bin/trunk"
+          fi
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/bin/trunk" --version
+          "$trunk_bin" --version
 
       - name: Install the font subsetter
         # packaging/acowork/subset-ui-font.py cuts the Chinese interface face down
@@ -80,16 +88,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ runner.os }}" = "Windows" ]; then
+          if [ "$RUNNER_OS" = "Windows" ]; then
             # A venv on Windows has no python3.exe shim for the staging script to
             # call, and the runner's python3 is the same interpreter as python.
             python -m pip install --quiet --upgrade fonttools
+            py=python
           else
             python3 -m venv "$RUNNER_TEMP/venv"
             "$RUNNER_TEMP/venv/bin/pip" install --quiet --upgrade pip fonttools
             echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+            # GITHUB_PATH only reaches the next step, so verify with the venv's own.
+            py="$RUNNER_TEMP/venv/bin/python"
           fi
-          python3 -c "import fontTools; print('fontTools', fontTools.version)"
+          "$py" -c "import fontTools; print('fontTools', fontTools.version)"
 
       - name: Check out craft-fonts
         shell: bash
