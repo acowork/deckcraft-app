@@ -1,0 +1,181 @@
+name: acowork-hosted
+
+# Builds the ACowork hosted package for all three platforms, one runner each:
+# the staging script (packaging/acowork/package.sh, package.ps1 on Windows) plus
+# acowork-pack-app. Nothing here is platform-specific beyond the runner triple —
+# the wasm `ui/` is built from source on every leg, so a new version needs no
+# package published beforehand.
+#
+# The run keeps each `.app.zip` as a workflow artifact; ticking `upload` also
+# adds it to the already published `v<version>-acowork` release (same tag, three
+# platforms — no new tag).
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "Upload the built .app.zip files to the v<version>-acowork release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  hosted:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-latest
+            trunk_triple: x86_64-pc-windows-msvc
+          - platform: macos-aarch64
+            os: macos-15
+            trunk_triple: aarch64-apple-darwin
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            trunk_triple: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          v=$(awk '/^\[workspace.package\]/{f=1} f&&/^version/{gsub(/[",]/,"");print $3;exit}' Cargo.toml)
+          [ -n "$v" ] || { echo "no workspace version in Cargo.toml" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "version $v"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install trunk
+        # packaging/acowork/toolchain.env is committed and is the only place the
+        # versions live. Sourced, not parsed into GITHUB_ENV: the file is plain
+        # KEY=VALUE shell and bash is the shell on every runner.
+        shell: bash
+        run: |
+          set -euo pipefail
+          . packaging/acowork/toolchain.env
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${{ matrix.trunk_triple }}.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/trunk" --version
+
+      - name: Install the font subsetter
+        # packaging/acowork/subset-ui-font.py cuts the Chinese interface face down
+        # to the hanzi the app's i18n actually draws; it needs fontTools, which is
+        # not in the runner's Python. Apps without that script skip this step.
+        if: hashFiles('packaging/acowork/subset-ui-font.py') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            # A venv on Windows has no python3.exe shim for the staging script to
+            # call, and the runner's python3 is the same interpreter as python.
+            python -m pip install --quiet --upgrade fonttools
+          else
+            python3 -m venv "$RUNNER_TEMP/venv"
+            "$RUNNER_TEMP/venv/bin/pip" install --quiet --upgrade pip fonttools
+            echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          fi
+          python3 -c "import fontTools; print('fontTools', fontTools.version)"
+
+      - name: Check out craft-fonts
+        shell: bash
+        run: |
+          set -euo pipefail
+          . packaging/acowork/toolchain.env
+          git init -q "$RUNNER_TEMP/craft-fonts"
+          git -C "$RUNNER_TEMP/craft-fonts" remote add origin "$FONTS_REPO"
+          git -C "$RUNNER_TEMP/craft-fonts" fetch -q --depth 1 origin "$FONTS_REF"
+          git -C "$RUNNER_TEMP/craft-fonts" checkout -q FETCH_HEAD
+          test -f "$RUNNER_TEMP/craft-fonts/fonts/manifest.txt"
+
+      - name: Check out craft-i18n
+        # The apps that embed their interface catalogs pin them by craft-i18n.rev.
+        # Apps without that file skip this step.
+        if: hashFiles('craft-i18n.rev') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          . packaging/acowork/toolchain.env
+          rev="$(tr -d '[:space:]' < craft-i18n.rev)"
+          git init -q "$RUNNER_TEMP/craft-i18n"
+          git -C "$RUNNER_TEMP/craft-i18n" remote add origin "$I18N_REPO"
+          git -C "$RUNNER_TEMP/craft-i18n" fetch -q --depth 1 origin "$rev"
+          git -C "$RUNNER_TEMP/craft-i18n" checkout -q FETCH_HEAD
+          test -d "$RUNNER_TEMP/craft-i18n/language-data"
+          echo "CRAFT_I18N_DIR=$RUNNER_TEMP/craft-i18n" >> "$GITHUB_ENV"
+
+      - name: Build acowork-pack-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          . packaging/acowork/toolchain.env
+          git init -q "$RUNNER_TEMP/acowork"
+          git -C "$RUNNER_TEMP/acowork" remote add origin "$PACKER_REPO"
+          git -C "$RUNNER_TEMP/acowork" fetch -q --depth 1 origin "$PACKER_REF"
+          git -C "$RUNNER_TEMP/acowork" checkout -q FETCH_HEAD
+          cargo build --release --manifest-path "$RUNNER_TEMP/acowork/core/Cargo.toml" \
+            -p acowork-sign --bin acowork-pack-app
+
+      - name: Stage the app tree
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          WITH_WEB_UI: "1"
+          CRAFT_FONTS_DIR: ${{ runner.temp }}/craft-fonts
+        run: bash packaging/acowork/package.sh
+
+      - name: Stage the app tree (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CRAFT_FONTS_DIR: ${{ runner.temp }}/craft-fonts
+        run: pwsh -File packaging/acowork/package.ps1 -WithWebUi
+
+      - name: Pack the .app
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          plat='${{ matrix.platform }}'
+          dir=$(ls -d "dist/acowork/"*-"$plat" | head -1)
+          app=$(basename "$dir"); app=${app%-"$plat"}
+          name="$app-${{ steps.ver.outputs.version }}-$plat.app"
+          # The packer keeps no extension on Unix and .exe on Windows.
+          packer=$(find "$RUNNER_TEMP/acowork/core/target/release" -maxdepth 1 -type f \
+            \( -name acowork-pack-app -o -name acowork-pack-app.exe \) | head -1)
+          [ -n "$packer" ] || { echo "no acowork-pack-app was built" >&2; exit 1; }
+          "$packer" --app-dir "$dir" --output "dist/acowork/$name"
+          cp "dist/acowork/$name" "dist/acowork/$name.zip"
+          shasum -a 256 "dist/acowork/$name" "dist/acowork/$name.zip"
+          echo "$(wc -c < "dist/acowork/$name.zip") bytes"
+          echo "asset=$name.zip" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.asset }}
+          path: dist/acowork/${{ steps.pack.outputs.asset }}
+          if-no-files-found: error
+
+      - name: Add the asset to the existing release
+        if: ${{ inputs.upload }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "v${{ steps.ver.outputs.version }}-acowork" \
+            "dist/acowork/${{ steps.pack.outputs.asset }}" \
+            --repo "${{ github.repository }}"
